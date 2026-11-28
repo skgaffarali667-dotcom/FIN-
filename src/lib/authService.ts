@@ -1,0 +1,1453 @@
+import { AuthMFAVerifyResponse, User } from '@supabase/supabase-js';
+import { getSupabase, getSupabaseConfig, isNetworkOnline, normalizeSupabaseUrl } from './supabase';
+import {
+  AdminPermissionKey,
+  AdminPermissions,
+  AdminRole,
+  AuthenticatedAdminContext,
+  AuthenticatorAssuranceLevel,
+  DEFAULT_SUBADMIN_PERMISSIONS,
+  FULL_ADMIN_PERMISSIONS,
+  MfaAssuranceStatus,
+  MfaFactorSummary,
+  MfaRecoveryCodesStatus,
+} from '../types/finvoyage';
+
+async function getExposedSchemaForAuth(): Promise<Map<string, string[]> | null> {
+  const config = getSupabaseConfig();
+  if (!config.url || !config.anonKey) return null;
+  try {
+    const supabase = getSupabase();
+    let bearer = config.anonKey;
+    if (supabase) {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token) bearer = data.session.access_token;
+    }
+    const res = await fetch(`${normalizeSupabaseUrl(config.url)}/rest/v1/`, {
+      method: 'GET',
+      headers: {
+        apikey: config.anonKey,
+        Authorization: `Bearer ${bearer}`,
+        Accept: 'application/openapi+json, application/json',
+      },
+    });
+    if (!res.ok) return null;
+    const spec = await res.json();
+    const defs = (spec?.definitions || spec?.components?.schemas || {}) as Record<string, any>;
+    const map = new Map<string, string[]>();
+    for (const [tbl, def] of Object.entries(defs)) {
+      const cols = def?.properties ? Object.keys(def.properties) : [];
+      map.set(tbl, cols);
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+export async function hasSupabaseJwtSession(): Promise<boolean> {
+  const supabase = getSupabase();
+  if (!supabase) return false;
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    return Boolean(!error && data?.session?.access_token);
+  } catch {
+    return false;
+  }
+}
+
+export const SUPER_ADMIN_EMAILS = [
+  'skimraiali786@gmail.com',
+  'finvoyage2026@gmail.com',
+  'skgaffarali667@gmail.com',
+  'admin@finvoyage.in',
+];
+
+const ADMIN_SESSION_STORAGE_KEY = 'finvoyage_admin_session';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours strict session window
+const RECENT_AUTH_WINDOW_MS = 1000 * 60 * 10; // 10 minutes for sensitive MFA security changes
+
+let inMemoryAdminContext: AuthenticatedAdminContext | null = null;
+let lastInteractiveReauthAt = 0;
+
+// In-memory rate limiting for OTP / recovery code verification attempts per user
+const otpAttemptMap = new Map<
+  string,
+  { failures: number; lockedUntil: number; mustReauthenticate: boolean }
+>();
+
+export interface OtpRateLimitState {
+  isLocked: boolean;
+  remainingSeconds: number;
+  failures: number;
+  mustReauthenticate: boolean;
+}
+
+export function getOtpRateLimitState(userId?: string | null): OtpRateLimitState {
+  const key = userId || 'anonymous_admin';
+  const entry = otpAttemptMap.get(key);
+  if (!entry) {
+    return { isLocked: false, remainingSeconds: 0, failures: 0, mustReauthenticate: false };
+  }
+  const remainingMs = Math.max(0, entry.lockedUntil - Date.now());
+  return {
+    isLocked: remainingMs > 0 || entry.mustReauthenticate,
+    remainingSeconds: Math.ceil(remainingMs / 1000),
+    failures: entry.failures,
+    mustReauthenticate: entry.mustReauthenticate,
+  };
+}
+
+function recordOtpFailure(userId?: string | null): OtpRateLimitState {
+  const key = userId || 'anonymous_admin';
+  const prev = otpAttemptMap.get(key) || { failures: 0, lockedUntil: 0, mustReauthenticate: false };
+  const failures = prev.failures + 1;
+  let lockedUntil = prev.lockedUntil;
+  let mustReauthenticate = prev.mustReauthenticate;
+
+  if (failures >= 10) {
+    mustReauthenticate = true;
+    lockedUntil = Date.now() + 1000 * 60 * 5;
+  } else if (failures >= 5) {
+    const extraBatches = Math.floor((failures - 5) / 2);
+    const cooldownMs = Math.min(1000 * 60 * 5, 1000 * 60 * Math.pow(2, extraBatches));
+    lockedUntil = Date.now() + cooldownMs;
+  }
+
+  otpAttemptMap.set(key, { failures, lockedUntil, mustReauthenticate });
+  return getOtpRateLimitState(key);
+}
+
+function clearOtpFailures(userId?: string | null): void {
+  const key = userId || 'anonymous_admin';
+  otpAttemptMap.delete(key);
+}
+
+export interface AdminAuthResult {
+  success: boolean;
+  user?: User;
+  error?: string;
+  isAdmin?: boolean;
+  adminContext?: AuthenticatedAdminContext;
+  mfaRequired?: boolean;
+  mfaMode?: 'challenge' | 'enroll';
+  mfaStatus?: MfaAssuranceStatus;
+  remainingCooldownSec?: number;
+  mustReauthenticate?: boolean;
+}
+
+export interface TotpEnrollmentStartResult {
+  success: boolean;
+  factorId?: string;
+  qrCodeSvgDataUrl?: string;
+  secret?: string;
+  uri?: string;
+  friendlyName?: string;
+  error?: string;
+}
+
+export function isDesignatedSuperAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return SUPER_ADMIN_EMAILS.includes(email.toLowerCase().trim());
+}
+
+export function normalizePermissions(
+  raw: unknown,
+  role: AdminRole
+): AdminPermissions {
+  if (role === 'super_admin') {
+    return { ...FULL_ADMIN_PERMISSIONS };
+  }
+  const source = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    dashboard: Boolean(source.dashboard),
+    users: Boolean(source.users),
+    payments: Boolean(source.payments),
+    withdrawals: Boolean(source.withdrawals),
+    wallets: Boolean(source.wallets),
+    qr_upi: Boolean(source.qr_upi),
+    bookings: Boolean(source.bookings),
+    winners: Boolean(source.winners),
+    notifications: Boolean(source.notifications),
+    campaigns: Boolean(source.campaigns),
+    referrals: Boolean(source.referrals),
+    support: Boolean(source.support),
+    reports: Boolean(source.reports),
+    apk_management: Boolean(source.apk_management),
+    settings: Boolean(source.settings),
+    sql_management: Boolean(source.sql_management),
+  };
+}
+
+function clearLocalAdminSessionState(): void {
+  inMemoryAdminContext = null;
+  try {
+    localStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+    sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getActiveAdminContext(): AuthenticatedAdminContext | null {
+  if (
+    inMemoryAdminContext &&
+    inMemoryAdminContext.aal === 'aal2' &&
+    Date.now() < inMemoryAdminContext.sessionExpiresAt
+  ) {
+    return inMemoryAdminContext;
+  }
+  try {
+    const raw = localStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const expiresAt = parsed.expiresAt || (parsed.timestamp ? parsed.timestamp + SESSION_TTL_MS : 0);
+      const ctx = parsed.adminContext as AuthenticatedAdminContext | undefined;
+      if (parsed.email && Date.now() < expiresAt && ctx && ctx.aal === 'aal2') {
+        inMemoryAdminContext = ctx;
+        return inMemoryAdminContext;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function hasAdminPermission(
+  context: AuthenticatedAdminContext | null | undefined,
+  permission: AdminPermissionKey
+): boolean {
+  if (!context || !context.isActive) return false;
+  if (context.aal !== 'aal2') return false;
+  if (Date.now() >= context.sessionExpiresAt) return false;
+  if (context.role === 'super_admin') return true;
+  return Boolean(context.permissions?.[permission]);
+}
+
+export function requireAdminPermission(permission: AdminPermissionKey): AuthenticatedAdminContext {
+  const ctx = getActiveAdminContext();
+  if (!ctx) {
+    throw new Error('Unauthorized: Verified AAL2 Admin session is missing or expired. Please sign in again.');
+  }
+  if (!ctx.isActive) {
+    throw new Error('Account Disabled: This admin account has been deactivated by a Super Admin.');
+  }
+  if (ctx.aal !== 'aal2') {
+    throw new Error('MFA Verification Required: Complete Authenticator 2FA verification to proceed.');
+  }
+  if (!hasAdminPermission(ctx, permission)) {
+    throw new Error(`Permission Denied: Your role lacks the "${permission}" permission.`);
+  }
+  return ctx;
+}
+
+export function requireSuperAdmin(): AuthenticatedAdminContext {
+  const ctx = getActiveAdminContext();
+  if (!ctx || ctx.role !== 'super_admin' || !ctx.isActive || ctx.aal !== 'aal2') {
+    throw new Error(
+      'Super Admin AAL2 Required: Only an MFA-verified Super Admin can manage Admin accounts & security.'
+    );
+  }
+  return ctx;
+}
+
+export async function requireAuthenticatedAdminAal2(): Promise<{
+  user: User;
+  context: AuthenticatedAdminContext;
+  mfaStatus: MfaAssuranceStatus;
+}> {
+  if (!isNetworkOnline()) {
+    throw new Error('Offline: active internet connection to Supabase is required.');
+  }
+  const supabase = getSupabase();
+  if (!supabase) {
+    throw new Error('Supabase client is not configured.');
+  }
+  const { data: sessionRes, error: sessionErr } = await supabase.auth.getSession();
+  if (sessionErr || !sessionRes?.session?.user) {
+    throw new Error('No active Supabase Auth session found. Please sign in again.');
+  }
+  const user = sessionRes.session.user;
+  const roleInfo = await verifyUserAdminRole(user);
+  if (!roleInfo.isAdmin || !roleInfo.isActive) {
+    throw new Error(roleInfo.deniedReason || 'Active Admin authorization is required.');
+  }
+  const mfaStatus = await getMfaAssuranceStatus();
+  if (mfaStatus.currentLevel !== 'aal2') {
+    throw new Error('AAL2 MFA verification is required before performing this security action.');
+  }
+  const context: AuthenticatedAdminContext = {
+    email: user.email || '',
+    userId: user.id,
+    fullName: roleInfo.fullName,
+    role: roleInfo.role,
+    permissions: roleInfo.permissions,
+    isActive: true,
+    roleSource: roleInfo.roleSource || 'supabase_mfa_aal2',
+    sessionExpiresAt: getActiveAdminContext()?.sessionExpiresAt || Date.now() + SESSION_TTL_MS,
+    aal: 'aal2',
+    mfaVerifiedAt: mfaStatus.lastMfaVerifiedAt || Date.now(),
+  };
+  return { user, context, mfaStatus };
+}
+
+/**
+ * Verifies if an authenticated Supabase user possesses the Super Admin or Admin role
+ * and loads their granular permission map. Never creates an admin account automatically.
+ */
+export async function verifyUserAdminRole(user: User): Promise<{
+  isAdmin: boolean;
+  role: AdminRole;
+  permissions: AdminPermissions;
+  isActive: boolean;
+  fullName: string;
+  roleSource?: string;
+  deniedReason?: string;
+}> {
+  const emailLower = (user.email || '').toLowerCase().trim();
+  const displayName =
+    String(user.user_metadata?.full_name || user.email?.split('@')[0] || 'Administrator');
+
+  // 1. Designated Super Admins can never be downgraded
+  if (isDesignatedSuperAdminEmail(emailLower)) {
+    return {
+      isAdmin: true,
+      role: 'super_admin',
+      permissions: { ...FULL_ADMIN_PERMISSIONS },
+      isActive: true,
+      fullName: displayName,
+      roleSource: 'designated_super_admin',
+    };
+  }
+
+  // 2. Trusted server-set app_metadata super_admin claim
+  if (user.app_metadata?.role === 'super_admin') {
+    return {
+      isAdmin: true,
+      role: 'super_admin',
+      permissions: { ...FULL_ADMIN_PERMISSIONS },
+      isActive: true,
+      fullName: displayName,
+      roleSource: 'auth.app_metadata(super_admin)',
+    };
+  }
+
+  const supabase = getSupabase();
+  const exposedSchema = await getExposedSchemaForAuth();
+
+  // 3. Authoritative public.admin_users check (uses verified `identifier` column; enforces is_active & granular permissions)
+  if (supabase && (!exposedSchema || exposedSchema.has('admin_users'))) {
+    try {
+      const adminCols = exposedSchema?.get('admin_users') || [];
+      const hasCol = (col: string) =>
+        adminCols.length === 0 ? col !== 'email' && col !== 'user_id' : adminCols.includes(col);
+
+      const selectCols = ['id', 'identifier', 'email', 'full_name', 'role', 'is_active', 'permissions'].filter(
+        c => (adminCols.length === 0 ? c !== 'email' : adminCols.includes(c))
+      );
+
+      const filters: string[] = [];
+      if (emailLower) {
+        if (hasCol('identifier')) filters.push(`identifier.ilike.${emailLower}`);
+        if (adminCols.includes('email')) filters.push(`email.ilike.${emailLower}`);
+      }
+      if (user.id && adminCols.includes('user_id')) {
+        filters.push(`user_id.eq.${user.id}`);
+      }
+
+      if (filters.length > 0 && selectCols.length > 0) {
+        const { data: adminRow, error: adminErr } = await supabase
+          .from('admin_users')
+          .select(selectCols.join(', '))
+          .or(filters.join(','))
+          .limit(1)
+          .maybeSingle();
+
+        if (!adminErr && adminRow) {
+          const rowAny = adminRow as Record<string, any>;
+          if (rowAny.is_active === false) {
+            return {
+              isAdmin: false,
+              role: 'admin',
+              permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+              isActive: false,
+              fullName: String(rowAny.full_name || displayName),
+              roleSource: 'public.admin_users',
+              deniedReason: 'This Admin account has been disabled by a Super Admin.',
+            };
+          }
+
+          const rawRole = String(rowAny.role || 'admin').toLowerCase();
+          const role: AdminRole =
+            rawRole === 'super_admin' || rawRole === 'superadmin' ? 'super_admin' : 'admin';
+
+          return {
+            isAdmin: true,
+            role,
+            permissions: normalizePermissions(rowAny.permissions, role),
+            isActive: true,
+            fullName: String(rowAny.full_name || displayName),
+            roleSource: 'public.admin_users',
+          };
+        }
+      }
+    } catch {
+      // Table might not exist yet; continue to fallbacks
+    }
+  }
+
+  if (!supabase) {
+    return {
+      isAdmin: false,
+      role: 'admin',
+      permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+      isActive: false,
+      fullName: displayName,
+    };
+  }
+
+  // 4. Optional user_roles table check (never grants permissions if deactivated in admin_users)
+  if (!exposedSchema || exposedSchema.has('user_roles')) {
+    try {
+      const { data: roleRow, error: roleErr } = await supabase
+        .from('user_roles')
+        .select('role')
+        .eq('user_id', user.id)
+        .in('role', ['admin', 'super_admin'])
+        .limit(1)
+        .maybeSingle();
+
+      if (!roleErr && roleRow) {
+        const role: AdminRole = roleRow.role === 'super_admin' ? 'super_admin' : 'admin';
+        return {
+          isAdmin: true,
+          role,
+          permissions:
+            role === 'super_admin'
+              ? { ...FULL_ADMIN_PERMISSIONS }
+              : { ...DEFAULT_SUBADMIN_PERMISSIONS },
+          isActive: true,
+          fullName: displayName,
+          roleSource: 'public.user_roles',
+        };
+      }
+    } catch {
+      // Safe to continue
+    }
+  }
+
+  return {
+    isAdmin: false,
+    role: 'admin',
+    permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+    isActive: false,
+    fullName: displayName,
+  };
+}
+
+/**
+ * Normalizes user ID or Email input
+ */
+export function normalizeAdminIdentifier(raw: string): string {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return '';
+  if (clean.includes('@')) {
+    return clean;
+  }
+  if (clean === 'finvoyage2026' || clean === 'admin' || clean === 'root') {
+    return 'finvoyage2026@gmail.com';
+  }
+  return `${clean}@gmail.com`;
+}
+
+function persistAdminSession(ctx: AuthenticatedAdminContext): void {
+  if (ctx.aal !== 'aal2') {
+    clearLocalAdminSessionState();
+    return;
+  }
+  inMemoryAdminContext = ctx;
+  try {
+    localStorage.setItem(
+      ADMIN_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        email: ctx.email,
+        id: ctx.userId,
+        timestamp: Date.now(),
+        expiresAt: ctx.sessionExpiresAt,
+        adminContext: ctx,
+      })
+    );
+  } catch (e) {
+    console.warn('Could not persist local admin session', e);
+  }
+}
+
+async function fetchRecoveryCodesStatusSafe(): Promise<MfaRecoveryCodesStatus> {
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { supported: false, configured: false, total: 0, remaining: 0, disabledReason: 'Supabase unconfigured' };
+  }
+  try {
+    const { data, error } = await supabase.auth.mfa.recoveryCodes.getStatus();
+    if (error) {
+      const code = (error as { code?: string }).code || '';
+      const msg = error.message || '';
+      if (
+        code === 'mfa_recovery_codes_enroll_not_enabled' ||
+        code === 'mfa_recovery_codes_verify_not_enabled' ||
+        /not enabled|disabled|not found.*endpoint|404/i.test(msg)
+      ) {
+        return {
+          supported: false,
+          configured: false,
+          total: 0,
+          remaining: 0,
+          disabledReason: 'Recovery codes are not enabled in Supabase Auth settings.',
+        };
+      }
+      if (code === 'mfa_factor_not_found') {
+        return { supported: true, configured: false, total: 0, remaining: 0 };
+      }
+      return {
+        supported: true,
+        configured: false,
+        total: 0,
+        remaining: 0,
+        disabledReason: msg,
+      };
+    }
+    return {
+      supported: true,
+      configured: Boolean(data && data.total > 0),
+      total: data?.total ?? 0,
+      remaining: data?.remaining ?? 0,
+    };
+  } catch (err: unknown) {
+    return {
+      supported: false,
+      configured: false,
+      total: 0,
+      remaining: 0,
+      disabledReason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Reads native Supabase Auth MFA Assurance Level (aal1/aal2), enrolled TOTP factors,
+ * AMR timestamps, and recovery codes status.
+ */
+export async function getMfaAssuranceStatus(): Promise<MfaAssuranceStatus> {
+  const supabase = getSupabase();
+  if (!supabase) {
+    return {
+      currentLevel: null,
+      nextLevel: null,
+      verifiedTotpFactors: [],
+      unverifiedTotpFactors: [],
+      allFactors: [],
+      recoveryCodes: { supported: false, configured: false, total: 0, remaining: 0 },
+    };
+  }
+
+  const [{ data: aalData }, { data: factorsData }, recoveryCodes] = await Promise.all([
+    supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+    supabase.auth.mfa.listFactors(),
+    fetchRecoveryCodesStatusSafe(),
+  ]);
+
+  const rawAll = Array.isArray(factorsData?.all) ? factorsData.all : [];
+  const allFactors: MfaFactorSummary[] = rawAll.map(f => ({
+    id: f.id,
+    friendlyName: f.friendly_name || 'Authenticator App',
+    factorType: f.factor_type,
+    status: f.status === 'verified' ? 'verified' : 'unverified',
+    createdAt: f.created_at,
+    updatedAt: f.updated_at,
+  }));
+
+  const verifiedTotpFactors = allFactors.filter(
+    f => f.factorType === 'totp' && f.status === 'verified'
+  );
+  const unverifiedTotpFactors = allFactors.filter(
+    f => f.factorType === 'totp' && f.status === 'unverified'
+  );
+
+  let lastMfaVerifiedAt: number | null = null;
+  let lastPasswordVerifiedAt: number | null = null;
+  const amrList = aalData?.currentAuthenticationMethods || [];
+  for (const entry of amrList) {
+    if (typeof entry === 'object' && entry !== null && 'method' in entry) {
+      const tsMs = typeof entry.timestamp === 'number' ? entry.timestamp * 1000 : 0;
+      const method = String(entry.method || '').toLowerCase();
+      if (method.includes('totp') || method.includes('mfa') || method.includes('recovery')) {
+        if (!lastMfaVerifiedAt || tsMs > lastMfaVerifiedAt) lastMfaVerifiedAt = tsMs;
+      }
+      if (method === 'password') {
+        if (!lastPasswordVerifiedAt || tsMs > lastPasswordVerifiedAt) lastPasswordVerifiedAt = tsMs;
+      }
+    }
+  }
+
+  return {
+    currentLevel: (aalData?.currentLevel as AuthenticatorAssuranceLevel | null) ?? null,
+    nextLevel: (aalData?.nextLevel as AuthenticatorAssuranceLevel | null) ?? null,
+    verifiedTotpFactors,
+    unverifiedTotpFactors,
+    allFactors,
+    recoveryCodes,
+    lastMfaVerifiedAt,
+    lastPasswordVerifiedAt,
+  };
+}
+
+export function isRecentAuthenticationValid(mfaStatus?: MfaAssuranceStatus | null): boolean {
+  const now = Date.now();
+  if (lastInteractiveReauthAt && now - lastInteractiveReauthAt <= RECENT_AUTH_WINDOW_MS) {
+    return true;
+  }
+  const mfaTs = mfaStatus?.lastMfaVerifiedAt || 0;
+  if (mfaTs && now - mfaTs <= RECENT_AUTH_WINDOW_MS) {
+    return true;
+  }
+  return false;
+}
+
+async function bestEffortTouchAdminLastLogin(email: string): Promise<void> {
+  const supabase = getSupabase();
+  if (!supabase || !email) return;
+  try {
+    const postAuthSchema = await getExposedSchemaForAuth();
+    const adminCols = postAuthSchema?.get('admin_users') || [];
+    if (postAuthSchema?.has('admin_users') && adminCols.includes('last_login_at')) {
+      const matchCol = adminCols.includes('identifier') ? 'identifier' : 'email';
+      await supabase
+        .from('admin_users')
+        .update({ last_login_at: new Date().toISOString() })
+        .ilike(matchCol, email.toLowerCase());
+    }
+  } catch {
+    // ignore if column/table isn't provisioned yet
+  }
+}
+
+async function finalizeAal2AdminContext(
+  user: User,
+  roleInfo: Awaited<ReturnType<typeof verifyUserAdminRole>>,
+  mfaStatus: MfaAssuranceStatus,
+  existingExpiresAt?: number
+): Promise<AuthenticatedAdminContext> {
+  const ctx: AuthenticatedAdminContext = {
+    email: user.email || '',
+    userId: user.id,
+    fullName: roleInfo.fullName,
+    role: roleInfo.role,
+    permissions: roleInfo.permissions,
+    isActive: true,
+    roleSource: roleInfo.roleSource || 'supabase_mfa_aal2',
+    sessionExpiresAt: existingExpiresAt || Date.now() + SESSION_TTL_MS,
+    aal: 'aal2',
+    mfaVerifiedAt: mfaStatus.lastMfaVerifiedAt || Date.now(),
+  };
+  persistAdminSession(ctx);
+  return ctx;
+}
+
+/**
+ * Step 1 of Admin Sign-In: Authenticates email + password via Supabase Auth and verifies
+ * active Admin/Super Admin role. Never grants Admin Panel access without verified AAL2 MFA.
+ */
+export async function signInAdmin(
+  identifier: string,
+  password: string
+): Promise<AdminAuthResult> {
+  const supabase = getSupabase();
+  const cleanEmail = normalizeAdminIdentifier(identifier);
+  const cleanPassword = password.trim();
+
+  if (!cleanEmail || !cleanPassword) {
+    return {
+      success: false,
+      error: 'Admin ID / Email এবং Password উভয়ই প্রদান করা আবশ্যক।',
+    };
+  }
+
+  if (!isNetworkOnline()) {
+    return {
+      success: false,
+      error: 'No internet connection detected. Admin login requires an active online Supabase connection.',
+    };
+  }
+
+  if (!supabase) {
+    return {
+      success: false,
+      error: 'Supabase URL or Anon Key is not configured. Online Supabase credentials are required for admin sign-in.',
+    };
+  }
+
+  try {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: cleanEmail,
+      password: cleanPassword,
+    });
+
+    if (error) {
+      const isNetworkErr =
+        !isNetworkOnline() ||
+        /failed to fetch|network|err_internet|load failed|fetcherror/i.test(error.message);
+
+      if (isNetworkErr) {
+        return {
+          success: false,
+          error: 'Unable to reach Supabase Authentication server. Check your internet connection and Supabase URL.',
+        };
+      }
+
+      let displayError = error.message;
+      if (
+        error.message.toLowerCase().includes('invalid login credentials') ||
+        error.message.toLowerCase().includes('invalid grant') ||
+        error.message.toLowerCase().includes('user not found')
+      ) {
+        displayError = 'ভুল Admin ID অথবা Password প্রদান করা হয়েছে। অনুগ্রহ করে সঠিক Supabase Auth অ্যাকাউন্ট তথ্য দিয়ে চেষ্টা করুন। (Invalid login credentials)';
+      }
+      return { success: false, error: displayError };
+    }
+
+    if (!data.user) {
+      return { success: false, error: 'Authentication failed. No user record returned.' };
+    }
+
+    const roleInfo = await verifyUserAdminRole(data.user);
+
+    if (!roleInfo.isAdmin || !roleInfo.isActive) {
+      await supabase.auth.signOut();
+      clearLocalAdminSessionState();
+      return {
+        success: false,
+        isAdmin: false,
+        error:
+          roleInfo.deniedReason ||
+          'প্রবেশাধিকার সংরক্ষিত: আপনি সাধারণ ব্যবহারকারী হিসেবে লগইন করেছেন। Admin Dashboard-এ প্রবেশ করতে অনুমোদিত Admin Role আবশ্যক। (Access Denied)',
+      };
+    }
+
+    clearOtpFailures(data.user.id);
+    const mfaStatus = await getMfaAssuranceStatus();
+
+    // Enforce AAL2 strictly before issuing Admin context
+    if (mfaStatus.currentLevel !== 'aal2') {
+      clearLocalAdminSessionState();
+      const mfaMode: 'challenge' | 'enroll' =
+        mfaStatus.verifiedTotpFactors.length > 0 ? 'challenge' : 'enroll';
+
+      return {
+        success: false,
+        user: data.user,
+        isAdmin: true,
+        mfaRequired: true,
+        mfaMode,
+        mfaStatus,
+      };
+    }
+
+    const ctx = await finalizeAal2AdminContext(data.user, roleInfo, mfaStatus);
+    await bestEffortTouchAdminLastLogin(ctx.email);
+
+    return {
+      success: true,
+      user: data.user,
+      isAdmin: true,
+      adminContext: ctx,
+      mfaRequired: false,
+      mfaStatus,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { success: false, error: `লগইন প্রক্রিয়ায় ত্রুটি (Online connection required): ${msg}` };
+  }
+}
+
+/**
+ * Initiates genuine Supabase Auth TOTP enrollment for an authenticated active Admin.
+ * Cleans up stale unverified TOTP factors first so setup never conflicts.
+ * Never persists TOTP secrets or QR URIs in localStorage.
+ */
+export async function startTotpMfaEnrollment(
+  friendlyName?: string
+): Promise<TotpEnrollmentStartResult> {
+  if (!isNetworkOnline()) {
+    return { success: false, error: 'Offline: active Supabase connection is required for MFA setup.' };
+  }
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { success: false, error: 'Supabase client is not configured.' };
+  }
+
+  try {
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    if (sessionErr || !sessionData?.session?.user) {
+      return { success: false, error: 'Please sign in with email and password before configuring Authenticator MFA.' };
+    }
+    const user = sessionData.session.user;
+    const roleInfo = await verifyUserAdminRole(user);
+    if (!roleInfo.isAdmin || !roleInfo.isActive) {
+      await signOutAdmin();
+      return {
+        success: false,
+        error: roleInfo.deniedReason || 'Access Denied: Active Admin authorization is required for MFA enrollment.',
+      };
+    }
+
+    // Clean up any stale unverified TOTP factors from abandoned setups
+    const { data: listed } = await supabase.auth.mfa.listFactors();
+    const existingAll = Array.isArray(listed?.all) ? listed.all : [];
+    for (const f of existingAll) {
+      if (f.factor_type === 'totp' && f.status === 'unverified') {
+        try {
+          await supabase.auth.mfa.unenroll({ factorId: f.id });
+        } catch {
+          // ignore cleanup failure if server forbids; friendlyName suffix below prevents collision
+        }
+      }
+    }
+
+    const verifiedCount = existingAll.filter(
+      f => f.factor_type === 'totp' && f.status === 'verified'
+    ).length;
+    const baseName = friendlyName?.trim() || 'FINVOYAGE Authenticator';
+    const resolvedFriendlyName =
+      verifiedCount > 0 ? `${baseName} (${new Date().toISOString().slice(11, 19)})` : baseName;
+
+    const { data, error } = await supabase.auth.mfa.enroll({
+      factorType: 'totp',
+      issuer: 'FINVOYAGE Admin',
+      friendlyName: resolvedFriendlyName,
+    });
+
+    if (error || !data?.totp) {
+      return {
+        success: false,
+        error: error?.message || 'Failed to initiate TOTP enrollment with Supabase Auth.',
+      };
+    }
+
+    return {
+      success: true,
+      factorId: data.id,
+      qrCodeSvgDataUrl: data.totp.qr_code,
+      secret: data.totp.secret,
+      uri: data.totp.uri,
+      friendlyName: data.friendly_name || resolvedFriendlyName,
+    };
+  } catch (err: unknown) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Cancels an unverified TOTP enrollment cleanly without leaving dangling unverified factors.
+ */
+export async function cancelUnverifiedTotpEnrollment(factorId: string): Promise<void> {
+  const supabase = getSupabase();
+  if (!supabase || !factorId) return;
+  try {
+    await supabase.auth.mfa.unenroll({ factorId });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function mapMfaErrorToFriendlyMessage(rawMsg: string, rateState: OtpRateLimitState): string {
+  if (rateState.mustReauthenticate) {
+    return 'অতিরিক্ত ভুল কোড দেওয়া হয়েছে। নিরাপত্তার জন্য অনুগ্রহ করে পুনরায় ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করুন। (Too many failed attempts; please sign in again)';
+  }
+  if (rateState.isLocked && rateState.remainingSeconds > 0) {
+    return `অতিরিক্ত ভুল OTP চেষ্টা। অনুগ্রহ করে ${rateState.remainingSeconds} সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।`;
+  }
+  if (/invalid.*totp|invalid.*code|verification_failed|mfa_verification_failed/i.test(rawMsg)) {
+    return 'ভুল 6-অঙ্কের Authenticator কোড। আপনার Google/Microsoft Authenticator অ্যাপের সর্বশেষ কোড লিখুন।';
+  }
+  if (/expired|challenge/i.test(rawMsg)) {
+    return 'OTP চ্যালেঞ্জের সময় শেষ হয়েছে। অনুগ্রহ করে নতুন 6-অঙ্কের কোড দিয়ে পুনরায় চেষ্টা করুন।';
+  }
+  if (/rate limit|too many|429|locked/i.test(rawMsg)) {
+    return 'সার্ভার থেকে সাময়িকভাবে অনেক বেশি চেষ্টা শনাক্ত হয়েছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।';
+  }
+  return rawMsg;
+}
+
+/**
+ * Step 2 of Admin Sign-In & First-Time Enrollment Activation:
+ * Verifies a 6-digit TOTP code via Supabase Auth MFA challenge + verify APIs,
+ * confirms AAL2 promotion + active Admin role, and only then grants dashboard access.
+ */
+export async function verifyTotpAndCompleteAdminLogin(
+  factorId: string,
+  rawCode: string
+): Promise<AdminAuthResult> {
+  const code = rawCode.replace(/\s+/g, '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    return {
+      success: false,
+      error: 'অনুগ্রহ করে Authenticator অ্যাপ থেকে সঠিক 6-অঙ্কের কোড লিখুন।',
+    };
+  }
+
+  if (!isNetworkOnline()) {
+    return {
+      success: false,
+      error: 'Offline: active Supabase connection is required to verify MFA.',
+    };
+  }
+
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { success: false, error: 'Supabase client is not configured.' };
+  }
+
+  const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+  const sessionUser = sessionData?.session?.user;
+  if (sessionErr || !sessionUser) {
+    clearLocalAdminSessionState();
+    return {
+      success: false,
+      mustReauthenticate: true,
+      error: 'Session expired. Please sign in with your email and password again.',
+    };
+  }
+
+  const lockState = getOtpRateLimitState(sessionUser.id);
+  if (lockState.mustReauthenticate) {
+    await signOutAdmin();
+    return {
+      success: false,
+      mustReauthenticate: true,
+      error: 'Too many invalid OTP attempts. For security, please re-authenticate with email and password.',
+    };
+  }
+  if (lockState.isLocked) {
+    return {
+      success: false,
+      remainingCooldownSec: lockState.remainingSeconds,
+      error: `Too many invalid attempts. Please wait ${lockState.remainingSeconds} seconds before trying again.`,
+    };
+  }
+
+  // Always re-verify active Admin role (never auto-creates admin records)
+  const roleInfo = await verifyUserAdminRole(sessionUser);
+  if (!roleInfo.isAdmin || !roleInfo.isActive) {
+    await signOutAdmin();
+    return {
+      success: false,
+      isAdmin: false,
+      error: roleInfo.deniedReason || 'Access Denied: Admin privileges revoked or inactive.',
+    };
+  }
+
+  try {
+    const { data: challengeData, error: challengeErr } = await supabase.auth.mfa.challenge({
+      factorId,
+    });
+
+    if (challengeErr || !challengeData?.id) {
+      return {
+        success: false,
+        error: challengeErr?.message || 'Unable to create MFA challenge. Please try again.',
+      };
+    }
+
+    const { data: verifyData, error: verifyErr } = await supabase.auth.mfa.verify({
+      factorId,
+      challengeId: challengeData.id,
+      code,
+    });
+
+    if (verifyErr || !verifyData) {
+      const nextRate = recordOtpFailure(sessionUser.id);
+      if (nextRate.mustReauthenticate) {
+        await signOutAdmin();
+      }
+      return {
+        success: false,
+        remainingCooldownSec: nextRate.remainingSeconds,
+        mustReauthenticate: nextRate.mustReauthenticate,
+        error: mapMfaErrorToFriendlyMessage(verifyErr?.message || 'Verification failed', nextRate),
+      };
+    }
+
+    // Confirm server-promoted AAL2 assurance level
+    const mfaStatus = await getMfaAssuranceStatus();
+    if (mfaStatus.currentLevel !== 'aal2') {
+      clearLocalAdminSessionState();
+      return {
+        success: false,
+        error: 'Supabase session did not upgrade to AAL2 after OTP verification. Please retry.',
+      };
+    }
+
+    clearOtpFailures(sessionUser.id);
+    lastInteractiveReauthAt = Date.now();
+
+    const verifiedUser = verifyData.user || sessionUser;
+    const ctx = await finalizeAal2AdminContext(verifiedUser, roleInfo, mfaStatus);
+    await bestEffortTouchAdminLastLogin(ctx.email);
+
+    return {
+      success: true,
+      user: verifiedUser,
+      isAdmin: true,
+      adminContext: ctx,
+      mfaRequired: false,
+      mfaStatus,
+    };
+  } catch (err: unknown) {
+    const nextRate = recordOtpFailure(sessionUser.id);
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      success: false,
+      remainingCooldownSec: nextRate.remainingSeconds,
+      mustReauthenticate: nextRate.mustReauthenticate,
+      error: mapMfaErrorToFriendlyMessage(msg, nextRate),
+    };
+  }
+}
+
+/**
+ * Verifies a single-use Supabase Auth MFA Recovery Code and promotes session to AAL2.
+ */
+export async function verifyRecoveryCodeAndCompleteAdminLogin(
+  rawCode: string
+): Promise<AdminAuthResult> {
+  const cleanCode = rawCode.trim();
+  if (!cleanCode || cleanCode.length < 8) {
+    return { success: false, error: 'Please enter a valid MFA recovery code.' };
+  }
+
+  if (!isNetworkOnline()) {
+    return { success: false, error: 'Offline: active Supabase connection is required.' };
+  }
+
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { success: false, error: 'Supabase client is not configured.' };
+  }
+
+  const { data: sessionData } = await supabase.auth.getSession();
+  const sessionUser = sessionData?.session?.user;
+  if (!sessionUser) {
+    clearLocalAdminSessionState();
+    return {
+      success: false,
+      mustReauthenticate: true,
+      error: 'Session expired. Please sign in with email and password again.',
+    };
+  }
+
+  const lockState = getOtpRateLimitState(sessionUser.id);
+  if (lockState.mustReauthenticate) {
+    await signOutAdmin();
+    return {
+      success: false,
+      mustReauthenticate: true,
+      error: 'Too many failed verification attempts. Please sign in again.',
+    };
+  }
+  if (lockState.isLocked) {
+    return {
+      success: false,
+      remainingCooldownSec: lockState.remainingSeconds,
+      error: `Please wait ${lockState.remainingSeconds} seconds before trying another code.`,
+    };
+  }
+
+  const roleInfo = await verifyUserAdminRole(sessionUser);
+  if (!roleInfo.isAdmin || !roleInfo.isActive) {
+    await signOutAdmin();
+    return {
+      success: false,
+      isAdmin: false,
+      error: roleInfo.deniedReason || 'Access Denied: Admin privileges revoked or inactive.',
+    };
+  }
+
+  try {
+    const { data, error }: AuthMFAVerifyResponse = await supabase.auth.mfa.recoveryCodes.verify({
+      code: cleanCode,
+    });
+
+    if (error || !data) {
+      const errCode = (error as { code?: string } | null)?.code || '';
+      if (errCode === 'mfa_recovery_codes_verify_not_enabled') {
+        return {
+          success: false,
+          error:
+            'Recovery codes are disabled on this Supabase Auth server. Contact a Super Admin to reset your MFA factor.',
+        };
+      }
+      const nextRate = recordOtpFailure(sessionUser.id);
+      if (nextRate.mustReauthenticate) {
+        await signOutAdmin();
+      }
+      return {
+        success: false,
+        remainingCooldownSec: nextRate.remainingSeconds,
+        mustReauthenticate: nextRate.mustReauthenticate,
+        error:
+          errCode === 'mfa_recovery_codes_locked'
+            ? 'Recovery code verification is temporarily locked due to repeated invalid attempts.'
+            : mapMfaErrorToFriendlyMessage(error?.message || 'Invalid or already used recovery code.', nextRate),
+      };
+    }
+
+    const mfaStatus = await getMfaAssuranceStatus();
+    if (mfaStatus.currentLevel !== 'aal2') {
+      return {
+        success: false,
+        error: 'Session did not upgrade to AAL2 after recovery code verification.',
+      };
+    }
+
+    clearOtpFailures(sessionUser.id);
+    lastInteractiveReauthAt = Date.now();
+    const verifiedUser = data.user || sessionUser;
+    const ctx = await finalizeAal2AdminContext(verifiedUser, roleInfo, mfaStatus);
+    await bestEffortTouchAdminLastLogin(ctx.email);
+
+    return {
+      success: true,
+      user: verifiedUser,
+      isAdmin: true,
+      adminContext: ctx,
+      mfaRequired: false,
+      mfaStatus,
+    };
+  } catch (err: unknown) {
+    const nextRate = recordOtpFailure(sessionUser.id);
+    return {
+      success: false,
+      remainingCooldownSec: nextRate.remainingSeconds,
+      mustReauthenticate: nextRate.mustReauthenticate,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Generates or regenerates native Supabase MFA Recovery Codes (requires AAL2).
+ */
+export async function generateAdminRecoveryCodes(regenerate = false): Promise<{
+  success: boolean;
+  codes?: string[];
+  total?: number;
+  error?: string;
+}> {
+  try {
+    const { mfaStatus } = await requireAuthenticatedAdminAal2();
+    const supabase = getSupabase()!;
+
+    if (mfaStatus.verifiedTotpFactors.length === 0) {
+      return {
+        success: false,
+        error: 'At least one verified Authenticator (TOTP) factor is required before generating recovery codes.',
+      };
+    }
+
+    const runCall = async (useRegen: boolean) =>
+      useRegen
+        ? supabase.auth.mfa.recoveryCodes.regenerate()
+        : supabase.auth.mfa.recoveryCodes.generate({ friendlyName: 'FINVOYAGE Admin Backup Codes' });
+
+    let { data, error } = await runCall(regenerate);
+    const errCode = (error as { code?: string } | null)?.code || '';
+
+    if (!regenerate && errCode === 'mfa_verified_factor_exists') {
+      const retry = await runCall(true);
+      data = retry.data;
+      error = retry.error;
+    } else if (regenerate && errCode === 'mfa_factor_not_found') {
+      const retry = await runCall(false);
+      data = retry.data;
+      error = retry.error;
+    }
+
+    if (error || !data?.codes) {
+      const finalCode = (error as { code?: string } | null)?.code || '';
+      if (finalCode === 'mfa_recovery_codes_enroll_not_enabled') {
+        return {
+          success: false,
+          error:
+            'Backup Recovery Codes are not enabled on your Supabase Auth project yet. Enable "MFA Recovery Codes" in Supabase Dashboard -> Authentication -> Multi-Factor Authentication.',
+        };
+      }
+      return {
+        success: false,
+        error: error?.message || 'Unable to generate recovery codes.',
+      };
+    }
+
+    const formatted = data.codes.map(c => (c.match(/.{1,4}/g) || [c]).join('-').toUpperCase());
+    return {
+      success: true,
+      codes: formatted,
+      total: data.total,
+    };
+  } catch (err: unknown) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Step-up OTP verification for recent-authentication enforcement inside the dashboard
+ * before sensitive MFA changes (factor replacement / recovery code regeneration).
+ */
+export async function stepUpVerifyCurrentTotp(
+  factorId: string,
+  rawCode: string
+): Promise<{ success: boolean; error?: string }> {
+  const code = rawCode.replace(/\s+/g, '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    return { success: false, error: 'Enter a valid 6-digit code from your Authenticator app.' };
+  }
+  try {
+    await requireAuthenticatedAdminAal2();
+    const supabase = getSupabase()!;
+    const { error } = await supabase.auth.mfa.challengeAndVerify({ factorId, code });
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    lastInteractiveReauthAt = Date.now();
+    return { success: true };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Password re-verification for recent-authentication enforcement before sensitive security changes.
+ */
+export async function reVerifyAdminPassword(password: string): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  if (!password.trim()) {
+    return { success: false, error: 'Current password is required.' };
+  }
+  try {
+    const { user } = await requireAuthenticatedAdminAal2();
+    const supabase = getSupabase()!;
+    const { error } = await supabase.auth.signInWithPassword({
+      email: user.email || '',
+      password: password.trim(),
+    });
+    if (error) {
+      return { success: false, error: 'Incorrect password.' };
+    }
+    // Re-check AAL2; note signInWithPassword may return aal1 if session wasn't preserved,
+    // so callers replacing a factor should prefer stepUpVerifyCurrentTotp when possible.
+    lastInteractiveReauthAt = Date.now();
+    return { success: true };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Safely unenrolls an old verified TOTP factor ONLY when at AAL2, recently authenticated,
+ * and at least one other verified TOTP factor remains active (preventing accidental lockout).
+ */
+export async function unenrollOldTotpFactor(factorId: string): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  try {
+    const { mfaStatus } = await requireAuthenticatedAdminAal2();
+    if (!isRecentAuthenticationValid(mfaStatus)) {
+      return {
+        success: false,
+        error: 'Recent MFA verification required (last 10 minutes). Verify a 6-digit OTP first.',
+      };
+    }
+
+    const remainingVerified = mfaStatus.verifiedTotpFactors.filter(f => f.id !== factorId);
+    if (remainingVerified.length === 0) {
+      return {
+        success: false,
+        error:
+          'Security Rule: Enroll and verify your new Authenticator app first before removing your existing TOTP factor.',
+      };
+    }
+
+    const supabase = getSupabase()!;
+    const { error } = await supabase.auth.mfa.unenroll({ factorId });
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Checks current active Supabase JWT session, verifies online status + admin privileges + AAL2 MFA + expiry,
+ * and refreshes live permissions from public.admin_users.
+ * NEVER grants Admin Panel access for an `aal1` session.
+ */
+export async function validateCurrentAdminSession(): Promise<AdminAuthResult> {
+  if (!isNetworkOnline()) {
+    return {
+      success: false,
+      error: 'Offline: active internet connection to Supabase is required.',
+    };
+  }
+
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { success: false, error: 'Supabase is not configured.' };
+  }
+
+  let storedExpiresAt = 0;
+  try {
+    const rawStored = localStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
+    if (rawStored) {
+      const storedData = JSON.parse(rawStored);
+      storedExpiresAt =
+        storedData.expiresAt ||
+        (storedData.timestamp ? storedData.timestamp + SESSION_TTL_MS : 0);
+      if (storedExpiresAt && Date.now() >= storedExpiresAt) {
+        await signOutAdmin();
+        return { success: false, error: 'Admin session expired after 12 hours. Please sign in again.' };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    if (!sessionErr && sessionData.session?.user && sessionData.session.access_token) {
+      const user = sessionData.session.user;
+      const roleInfo = await verifyUserAdminRole(user);
+
+      if (!roleInfo.isAdmin || !roleInfo.isActive) {
+        await signOutAdmin();
+        return { success: false, error: roleInfo.deniedReason || 'Admin access revoked or inactive.' };
+      }
+
+      const mfaStatus = await getMfaAssuranceStatus();
+
+      // Strict AAL2 Gate: hold AAL1 admin sessions on the MFA Challenge / Enrollment step
+      if (mfaStatus.currentLevel !== 'aal2') {
+        clearLocalAdminSessionState();
+        const mfaMode: 'challenge' | 'enroll' =
+          mfaStatus.verifiedTotpFactors.length > 0 ? 'challenge' : 'enroll';
+        return {
+          success: false,
+          user,
+          isAdmin: true,
+          mfaRequired: true,
+          mfaMode,
+          mfaStatus,
+        };
+      }
+
+      const ctx = await finalizeAal2AdminContext(user, roleInfo, mfaStatus, storedExpiresAt || undefined);
+      return {
+        success: true,
+        user,
+        isAdmin: true,
+        adminContext: ctx,
+        mfaRequired: false,
+        mfaStatus,
+      };
+    }
+  } catch (err) {
+    console.warn('Supabase getSession check failed:', err);
+  }
+
+  clearLocalAdminSessionState();
+  return { success: false };
+}
+
+/**
+ * Securely signs out the admin and clears all MFA/admin state.
+ */
+export async function signOutAdmin(): Promise<void> {
+  lastInteractiveReauthAt = 0;
+  clearLocalAdminSessionState();
+
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      await supabase.auth.signOut();
+    } catch (e) {
+      console.warn('Supabase signout warning:', e);
+    }
+  }
+}
+
+/**
+ * Allows the currently signed-in AAL2 Admin/Super Admin to update their own Supabase Auth password.
+ */
+export async function changeAdminPassword(newPassword: string): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  if (!isNetworkOnline()) {
+    return { success: false, error: 'Offline: active Supabase connection is required.' };
+  }
+  const cleanPassword = newPassword.trim();
+  if (cleanPassword.length < 8) {
+    return { success: false, error: 'New password must be at least 8 characters long.' };
+  }
+  try {
+    await requireAuthenticatedAdminAal2();
+    const supabase = getSupabase()!;
+    const { error } = await supabase.auth.updateUser({ password: cleanPassword });
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Triggers a Supabase Auth password reset email for an admin identifier.
+ */
+export async function requestAdminPasswordReset(identifier: string): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  if (!isNetworkOnline()) {
+    return { success: false, error: 'Offline: active Supabase connection is required.' };
+  }
+  const cleanEmail = normalizeAdminIdentifier(identifier);
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return { success: false, error: 'Please provide a valid admin email address.' };
+  }
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { success: false, error: 'Supabase client is not configured.' };
+  }
+  const redirectTo =
+    typeof window !== 'undefined' ? `${window.location.origin}/admin` : undefined;
+  const { error } = await supabase.auth.resetPasswordForEmail(
+    cleanEmail,
+    redirectTo ? { redirectTo } : undefined
+  );
+  if (error) {
+    return { success: false, error: error.message };
+  }
+  return { success: true };
+}

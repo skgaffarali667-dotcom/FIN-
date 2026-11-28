@@ -1,0 +1,451 @@
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+const DESIGNATED_SUPER_ADMINS = new Set([
+  'skimraiali786@gmail.com',
+  'finvoyage2026@gmail.com',
+  'skgaffarali667@gmail.com',
+  'admin@finvoyage.in',
+]);
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
+function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
+  try {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    return JSON.parse(atob(padded)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function base64UrlEncode(input: Uint8Array | string): string {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function pemToArrayBuffer(pem: string): ArrayBuffer {
+  const clean = pem
+    .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+    .replace(/-----END PRIVATE KEY-----/g, '')
+    .replace(/\s+/g, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+async function getGoogleAccessToken(serviceAccount: {
+  client_email: string;
+  private_key: string;
+  token_uri?: string;
+}): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claimSet = base64UrlEncode(
+    JSON.stringify({
+      iss: serviceAccount.client_email,
+      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      aud: serviceAccount.token_uri || 'https://oauth2.googleapis.com/token',
+      exp: now + 3600,
+      iat: now,
+    })
+  );
+
+  const signingInput = `${header}.${claimSet}`;
+  const key = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToArrayBuffer(serviceAccount.private_key),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+
+  const signature = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    key,
+    new TextEncoder().encode(signingInput)
+  );
+  const jwt = `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
+
+  const tokenRes = await fetch(serviceAccount.token_uri || 'https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: jwt,
+    }),
+  });
+
+  if (!tokenRes.ok) {
+    const errText = await tokenRes.text();
+    throw new Error(`OAuth token exchange failed (${tokenRes.status}): ${errText}`);
+  }
+
+  const tokenJson = await tokenRes.json();
+  if (!tokenJson.access_token) {
+    throw new Error('OAuth response did not contain access_token.');
+  }
+  return tokenJson.access_token;
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
+  }
+
+  if (req.method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed' }, 405);
+  }
+
+  const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
+  const fcmServiceAccountRaw = Deno.env.get('FCM_SERVICE_ACCOUNT_JSON') ?? '';
+
+  if (!supabaseUrl || !serviceRoleKey || !anonKey) {
+    return jsonResponse({ error: 'Supabase Edge Function environment is incomplete.' }, 500);
+  }
+
+  const authHeader = req.headers.get('Authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return jsonResponse({ error: 'Missing Bearer authorization header.' }, 401);
+  }
+  const jwt = authHeader.slice('Bearer '.length).trim();
+
+  const callerClient = createClient(supabaseUrl, anonKey, {
+    global: { headers: { Authorization: authHeader } },
+  });
+
+  const { data: callerData, error: callerErr } = await callerClient.auth.getUser();
+  if (callerErr || !callerData?.user) {
+    return jsonResponse({ error: 'Invalid or expired caller JWT.' }, 401);
+  }
+
+  // Enforce AAL2 Authenticator verification before dispatching push notifications
+  const jwtClaims = decodeJwtPayload(jwt);
+  const jwtAal = String(jwtClaims?.aal || '').toLowerCase();
+  const { data: aalCheck } = await callerClient.auth.mfa.getAuthenticatorAssuranceLevel(jwt);
+  const verifiedAal = aalCheck?.currentLevel || jwtAal;
+  if (verifiedAal !== 'aal2') {
+    return jsonResponse(
+      { error: 'Forbidden: AAL2 Authenticator verification is required to dispatch FCM broadcasts.' },
+      403
+    );
+  }
+
+  const callerEmail = (callerData.user.email || '').toLowerCase().trim();
+  const serviceClient = createClient(supabaseUrl, serviceRoleKey);
+
+  // Verify caller has notifications permission or Super Admin privileges
+  let authorized =
+    DESIGNATED_SUPER_ADMINS.has(callerEmail) ||
+    callerData.user.app_metadata?.role === 'super_admin';
+
+  if (!authorized && callerEmail) {
+    const { data: adminRow } = await serviceClient
+      .from('admin_users')
+      .select('role, is_active, permissions')
+      .ilike('identifier', callerEmail)
+      .maybeSingle();
+
+    if (adminRow && adminRow.is_active !== false) {
+      const isSuper = String(adminRow.role || '').toLowerCase() === 'super_admin';
+      const perms = (adminRow.permissions || {}) as Record<string, boolean>;
+      if (isSuper || perms.notifications === true) {
+        authorized = true;
+      }
+    }
+  }
+
+  if (!authorized) {
+    return jsonResponse(
+      { error: 'Forbidden: Notifications permission required to trigger FCM push broadcasts.' },
+      403
+    );
+  }
+
+  let body: { notification_id?: string; title?: string; message?: string };
+  try {
+    body = await req.json();
+  } catch {
+    return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+  }
+
+  const notificationId = String(body.notification_id || '').trim();
+  if (!notificationId) {
+    return jsonResponse({ error: 'notification_id is required.' }, 400);
+  }
+
+  // Fail honestly if Firebase Cloud Messaging credentials are not configured in Edge Secrets
+  if (!fcmServiceAccountRaw) {
+    return jsonResponse(
+      {
+        ok: false,
+        delivery_status: 'queued',
+        sent_count: 0,
+        failed_count: 0,
+        error:
+          'FCM_SERVICE_ACCOUNT_JSON secret is not configured in Supabase Edge Function secrets. Notification saved in in-app feed as queued.',
+      },
+      503
+    );
+  }
+
+  let serviceAccount: { project_id: string; client_email: string; private_key: string; token_uri?: string };
+  try {
+    serviceAccount = JSON.parse(fcmServiceAccountRaw);
+    if (!serviceAccount.project_id || !serviceAccount.client_email || !serviceAccount.private_key) {
+      throw new Error('Missing required fields in FCM_SERVICE_ACCOUNT_JSON.');
+    }
+  } catch (e) {
+    return jsonResponse(
+      { error: `Invalid FCM_SERVICE_ACCOUNT_JSON secret: ${e instanceof Error ? e.message : String(e)}` },
+      500
+    );
+  }
+
+  const { data: notif, error: notifErr } = await serviceClient
+    .from('notifications')
+    .select('id, title, message, notification_type, target_audience, target_user_ids')
+    .eq('id', notificationId)
+    .maybeSingle();
+
+  if (notifErr || !notif) {
+    return jsonResponse({ error: notifErr?.message || 'Notification record not found.' }, 404);
+  }
+
+  if (
+    notif.target_audience === 'selected' &&
+    (!Array.isArray(notif.target_user_ids) || notif.target_user_ids.length === 0)
+  ) {
+    const emptyTargetsErr =
+      'Selected-audience notification has empty target_user_ids; aborted to prevent unintended broadcast.';
+    await serviceClient
+      .from('notifications')
+      .update({
+        delivery_status: 'failed',
+        delivery_count: 0,
+        failed_count: 0,
+        failed_reason: emptyTargetsErr,
+      })
+      .eq('id', notificationId);
+
+    return jsonResponse(
+      {
+        ok: false,
+        delivery_status: 'failed',
+        sent_count: 0,
+        failed_count: 0,
+        error: emptyTargetsErr,
+      },
+      400
+    );
+  }
+
+  const { data: targetTokens, error: tokErr } = await serviceClient.rpc(
+    'get_notification_target_tokens',
+    { p_notification_id: notificationId }
+  );
+
+  if (tokErr) {
+    return jsonResponse({ error: `Failed resolving target tokens: ${tokErr.message}` }, 500);
+  }
+
+  const tokens = Array.isArray(targetTokens) ? targetTokens : [];
+  if (tokens.length === 0) {
+    let unlinkedNote = '';
+    if (notif.target_audience === 'selected' && Array.isArray(notif.target_user_ids) && notif.target_user_ids.length > 0) {
+      const numericIds: number[] = [];
+      const uuidIds: string[] = [];
+      for (const rawTarget of notif.target_user_ids) {
+        const cleaned = String(rawTarget || '').trim();
+        if (!cleaned) continue;
+        const stripped = cleaned.replace(/^FV-/i, '');
+        if (/^\d+$/.test(stripped)) {
+          const parsed = Number(stripped);
+          if (Number.isSafeInteger(parsed)) numericIds.push(parsed);
+        } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(cleaned)) {
+          uuidIds.push(cleaned);
+        }
+      }
+
+      const matchedUsers: { auth_user_id?: string | null }[] = [];
+      if (numericIds.length > 0) {
+        const { data: byNumericId, error: fuNumErr } = await serviceClient
+          .from('fundora_users')
+          .select('id, auth_user_id')
+          .in('id', numericIds);
+        if (!fuNumErr && Array.isArray(byNumericId)) {
+          matchedUsers.push(...byNumericId);
+        }
+      }
+      if (uuidIds.length > 0) {
+        const { data: byAuthUuid, error: fuUuidErr } = await serviceClient
+          .from('fundora_users')
+          .select('id, auth_user_id')
+          .in('auth_user_id', uuidIds);
+        if (!fuUuidErr && Array.isArray(byAuthUuid)) {
+          matchedUsers.push(...byAuthUuid);
+        }
+      }
+
+      if (matchedUsers.length > 0) {
+        const unlinkedCount = matchedUsers.filter(u => !u.auth_user_id).length;
+        if (unlinkedCount > 0) {
+          unlinkedNote = ` ${unlinkedCount} selected user(s) have no linked auth_user_id (legacy unlinked accounts).`;
+        }
+      }
+    }
+
+    const noTokenReason = `No active registered FCM device tokens matched target audience.${unlinkedNote}`;
+    await serviceClient
+      .from('notifications')
+      .update({
+        delivery_status: 'queued',
+        delivery_count: 0,
+        failed_count: 0,
+        failed_reason: noTokenReason,
+      })
+      .eq('id', notificationId);
+
+    return jsonResponse({
+      ok: false,
+      delivery_status: 'queued',
+      sent_count: 0,
+      failed_count: 0,
+      note: noTokenReason,
+    });
+  }
+
+  const accessToken = await getGoogleAccessToken(serviceAccount);
+  const fcmUrl = `https://fcm.googleapis.com/v1/projects/${serviceAccount.project_id}/messages:send`;
+
+  let sentCount = 0;
+  let failedCount = 0;
+  const deliveryRows: Record<string, unknown>[] = [];
+  const invalidTokenIds: string[] = [];
+
+  for (const t of tokens) {
+    try {
+      const fcmRes = await fetch(fcmUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          message: {
+            token: t.fcm_token,
+            notification: {
+              title: notif.title || body.title || 'FINVOYAGE',
+              body: notif.message || body.message || '',
+            },
+            data: {
+              notification_id: String(notif.id),
+              notification_type: String(notif.notification_type || 'general'),
+            },
+            android: {
+              priority: 'HIGH',
+            },
+          },
+        }),
+      });
+
+      const resText = await fcmRes.text();
+      if (fcmRes.ok) {
+        sentCount++;
+        let fcmId: string | null = null;
+        try {
+          fcmId = JSON.parse(resText).name || null;
+        } catch {
+          // ignore
+        }
+        deliveryRows.push({
+          notification_id: notificationId,
+          user_id: String(t.user_id),
+          device_token_id: t.token_id,
+          status: 'sent',
+          fcm_message_id: fcmId,
+          sent_at: new Date().toISOString(),
+        });
+      } else {
+        failedCount++;
+        if (resText.includes('UNREGISTERED') || resText.includes('NOT_FOUND')) {
+          invalidTokenIds.push(t.token_id);
+        }
+        deliveryRows.push({
+          notification_id: notificationId,
+          user_id: String(t.user_id),
+          device_token_id: t.token_id,
+          status: 'failed',
+          error_message: resText.slice(0, 400),
+          sent_at: new Date().toISOString(),
+        });
+      }
+    } catch (sendErr) {
+      failedCount++;
+      deliveryRows.push({
+        notification_id: notificationId,
+        user_id: String(t.user_id),
+        device_token_id: t.token_id,
+        status: 'failed',
+        error_message: sendErr instanceof Error ? sendErr.message : String(sendErr),
+        sent_at: new Date().toISOString(),
+      });
+    }
+  }
+
+  if (deliveryRows.length > 0) {
+    await serviceClient.from('notification_deliveries').insert(deliveryRows);
+  }
+  if (invalidTokenIds.length > 0) {
+    await serviceClient
+      .from('user_device_tokens')
+      .update({ is_active: false, updated_at: new Date().toISOString() })
+      .in('id', invalidTokenIds);
+  }
+
+  const finalStatus =
+    sentCount > 0 && failedCount === 0
+      ? 'sent'
+      : sentCount > 0 && failedCount > 0
+      ? 'partial'
+      : 'failed';
+
+  await serviceClient
+    .from('notifications')
+    .update({
+      delivery_status: finalStatus,
+      delivery_count: sentCount,
+      failed_count: failedCount,
+      failed_reason: failedCount > 0 ? `${failedCount} device(s) failed delivery.` : null,
+    })
+    .eq('id', notificationId);
+
+  return jsonResponse({
+    ok: sentCount > 0,
+    delivery_status: finalStatus,
+    sent_count: sentCount,
+    failed_count: failedCount,
+  });
+});

@@ -1,0 +1,378 @@
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+const DESIGNATED_SUPER_ADMINS = new Set([
+  'skimraiali786@gmail.com',
+  'finvoyage2026@gmail.com',
+  'skgaffarali667@gmail.com',
+  'admin@finvoyage.in',
+]);
+
+const PERMISSION_KEYS = [
+  'dashboard',
+  'users',
+  'payments',
+  'withdrawals',
+  'wallets',
+  'qr_upi',
+  'bookings',
+  'winners',
+  'notifications',
+  'campaigns',
+  'referrals',
+  'support',
+  'reports',
+  'apk_management',
+  'settings',
+  'sql_management',
+] as const;
+
+const FULL_PERMISSIONS: Record<string, boolean> = Object.fromEntries(
+  PERMISSION_KEYS.map((key) => [key, true])
+);
+
+function buildExplicitSubAdminPermissions(
+  raw?: Record<string, unknown>
+): Record<string, boolean> {
+  const result: Record<string, boolean> = {};
+  for (const key of PERMISSION_KEYS) {
+    result[key] = key === 'apk_management' ? false : raw?.[key] === true;
+  }
+  return result;
+}
+
+function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
+  try {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    return JSON.parse(atob(padded)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function findAuthUserByEmail(
+  serviceClient: ReturnType<typeof createClient>,
+  cleanEmail: string
+): Promise<{ id: string; email?: string | null } | null> {
+  let page = 1;
+  const perPage = 1000;
+  while (true) {
+    const { data: listRes, error: listErr } = await serviceClient.auth.admin.listUsers({
+      page,
+      perPage,
+    });
+    if (listErr) {
+      throw new Error(`Failed querying existing Auth users: ${listErr.message}`);
+    }
+    const users = Array.isArray(listRes?.users) ? listRes.users : [];
+    const match = users.find(
+      (u: { id?: string; email?: string | null }) =>
+        (u.email || '').toLowerCase().trim() === cleanEmail
+    );
+    if (match?.id) {
+      return { id: match.id, email: match.email };
+    }
+    if (users.length < perPage) {
+      return null;
+    }
+    page += 1;
+  }
+}
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
+  }
+
+  if (req.method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed' }, 405);
+  }
+
+  const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
+
+  if (!supabaseUrl || !serviceRoleKey || !anonKey) {
+    return jsonResponse({ error: 'Supabase Edge Function environment is incomplete.' }, 500);
+  }
+
+  const authHeader = req.headers.get('Authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return jsonResponse({ error: 'Missing Bearer authorization header.' }, 401);
+  }
+  const jwt = authHeader.slice('Bearer '.length).trim();
+
+  const callerClient = createClient(supabaseUrl, anonKey, {
+    global: { headers: { Authorization: authHeader } },
+  });
+
+  const { data: callerData, error: callerErr } = await callerClient.auth.getUser();
+  if (callerErr || !callerData?.user) {
+    return jsonResponse({ error: 'Invalid or expired caller JWT.' }, 401);
+  }
+
+  // Enforce AAL2 Authenticator verification on caller session
+  const jwtClaims = decodeJwtPayload(jwt);
+  const jwtAal = String(jwtClaims?.aal || '').toLowerCase();
+  const { data: aalCheck } = await callerClient.auth.mfa.getAuthenticatorAssuranceLevel(jwt);
+  const verifiedAal = aalCheck?.currentLevel || jwtAal;
+  if (verifiedAal !== 'aal2') {
+    return jsonResponse(
+      { error: 'Forbidden: AAL2 Authenticator verification is required to create admin accounts.' },
+      403
+    );
+  }
+
+  const callerEmail = (callerData.user.email || '').toLowerCase().trim();
+  const serviceClient = createClient(supabaseUrl, serviceRoleKey);
+
+  // Verify caller is an active Super Admin
+  let isSuperAdmin =
+    DESIGNATED_SUPER_ADMINS.has(callerEmail) ||
+    callerData.user.app_metadata?.role === 'super_admin';
+
+  if (!isSuperAdmin && callerEmail) {
+    const { data: callerAdminRow } = await serviceClient
+      .from('admin_users')
+      .select('role, is_active')
+      .ilike('identifier', callerEmail)
+      .maybeSingle();
+
+    if (
+      callerAdminRow &&
+      callerAdminRow.is_active !== false &&
+      String(callerAdminRow.role || '').toLowerCase() === 'super_admin'
+    ) {
+      isSuperAdmin = true;
+    }
+  }
+
+  if (!isSuperAdmin) {
+    return jsonResponse(
+      { error: 'Forbidden: Only verified Super Admins can provision admin accounts.' },
+      403
+    );
+  }
+
+  let payload: {
+    email?: string;
+    full_name?: string;
+    role?: string;
+    permissions?: Record<string, unknown>;
+    initial_password?: string;
+  };
+
+  try {
+    payload = await req.json();
+  } catch {
+    return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+  }
+
+  const cleanEmail = String(payload.email || '').trim().toLowerCase();
+  const fullName = String(payload.full_name || cleanEmail.split('@')[0] || 'Administrator').trim();
+  const requestedRole =
+    String(payload.role || 'admin').toLowerCase() === 'super_admin' ? 'super_admin' : 'admin';
+  const initialPassword =
+    typeof payload.initial_password === 'string' ? payload.initial_password.trim() : '';
+
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return jsonResponse({ error: 'Valid admin email address is required.' }, 400);
+  }
+
+  if (DESIGNATED_SUPER_ADMINS.has(cleanEmail) && requestedRole !== 'super_admin') {
+    return jsonResponse(
+      { error: 'Designated Super Admin accounts cannot be created as Sub-Admin.' },
+      400
+    );
+  }
+
+  if (initialPassword && initialPassword.length < 8) {
+    return jsonResponse({ error: 'Initial password must be at least 8 characters.' }, 400);
+  }
+
+  // 1. Check public.admin_users BEFORE creating or mutating any Supabase Auth user
+  const { data: existingAdmin, error: existingAdminErr } = await serviceClient
+    .from('admin_users')
+    .select('id, role')
+    .ilike('identifier', cleanEmail)
+    .maybeSingle();
+
+  if (existingAdminErr) {
+    return jsonResponse(
+      { error: `Failed checking existing admin records: ${existingAdminErr.message}` },
+      500
+    );
+  }
+
+  if (existingAdmin) {
+    return jsonResponse(
+      { error: `Admin account "${cleanEmail}" already exists in public.admin_users.` },
+      409
+    );
+  }
+
+  // 2. Resolve existing Auth user safely without duplicates, or require password to create one
+  let authUserId: string | null = null;
+  let authCreated = false;
+
+  try {
+    const existingAuth = await findAuthUserByEmail(serviceClient, cleanEmail);
+    if (existingAuth) {
+      authUserId = existingAuth.id;
+    } else {
+      if (!initialPassword || initialPassword.length < 8) {
+        return jsonResponse(
+          {
+            error:
+              'Initial password (minimum 8 characters) is required to create a new Supabase Auth user.',
+          },
+          400
+        );
+      }
+
+      const { data: createdAuth, error: createAuthErr } =
+        await serviceClient.auth.admin.createUser({
+          email: cleanEmail,
+          password: initialPassword,
+          email_confirm: true,
+          user_metadata: { full_name: fullName },
+          app_metadata:
+            requestedRole === 'super_admin' ? { role: 'super_admin' } : { role: 'admin' },
+        });
+
+      if (createAuthErr) {
+        const msgLower = createAuthErr.message.toLowerCase();
+        if (
+          msgLower.includes('already') ||
+          msgLower.includes('registered') ||
+          msgLower.includes('exists')
+        ) {
+          const raceMatch = await findAuthUserByEmail(serviceClient, cleanEmail);
+          if (!raceMatch?.id) {
+            return jsonResponse(
+              { error: `Auth lookup after conflict failed for "${cleanEmail}".` },
+              409
+            );
+          }
+          authUserId = raceMatch.id;
+        } else {
+          return jsonResponse(
+            { error: `Auth provisioning failed: ${createAuthErr.message}` },
+            400
+          );
+        }
+      } else {
+        authUserId = createdAuth?.user?.id || null;
+        authCreated = Boolean(authUserId);
+      }
+    }
+  } catch (authLookupErr) {
+    return jsonResponse(
+      {
+        error:
+          authLookupErr instanceof Error
+            ? authLookupErr.message
+            : 'Auth account resolution failed.',
+      },
+      500
+    );
+  }
+
+  if (!authUserId) {
+    return jsonResponse(
+      { error: 'Unable to resolve non-null auth_user_id for new admin account.' },
+      500
+    );
+  }
+
+  const rollbackAuthIfCreated = async () => {
+    if (authCreated && authUserId) {
+      try {
+        await serviceClient.auth.admin.deleteUser(authUserId);
+      } catch {
+        // Best-effort server-side cleanup to avoid orphan Auth users
+      }
+    }
+  };
+
+  // Every omitted permission explicitly defaults to false for Sub-Admins
+  const normalizedPermissions =
+    requestedRole === 'super_admin'
+      ? { ...FULL_PERMISSIONS }
+      : buildExplicitSubAdminPermissions(payload.permissions);
+
+  const nowIso = new Date().toISOString();
+  const rowId = crypto.randomUUID();
+
+  const insertPayload: Record<string, unknown> = {
+    id: rowId,
+    identifier: cleanEmail,
+    user_id: authUserId,
+    full_name: fullName,
+    password_hash: 'supabase_auth_managed',
+    role: requestedRole,
+    is_active: true,
+    permissions: normalizedPermissions,
+    created_by: callerEmail,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  try {
+    let { data: insertedRow, error: insertErr } = await serviceClient
+      .from('admin_users')
+      .insert([insertPayload])
+      .select()
+      .single();
+
+    if (insertErr && insertErr.message?.includes('user_id')) {
+      delete insertPayload.user_id;
+      const retry = await serviceClient
+        .from('admin_users')
+        .insert([insertPayload])
+        .select()
+        .single();
+      insertedRow = retry.data;
+      insertErr = retry.error;
+    }
+
+    if (insertErr || !insertedRow) {
+      await rollbackAuthIfCreated();
+      return jsonResponse(
+        { error: `Database insert failed: ${insertErr?.message || 'No row returned'}` },
+        500
+      );
+    }
+
+    const { password_hash: _omitted, ...safeAdminRow } = insertedRow as Record<string, unknown>;
+
+    return jsonResponse({
+      admin: safeAdminRow,
+      auth_user_id: authUserId,
+      auth_created: authCreated,
+    });
+  } catch (dbErr) {
+    await rollbackAuthIfCreated();
+    return jsonResponse(
+      {
+        error: `Admin creation failed: ${dbErr instanceof Error ? dbErr.message : String(dbErr)}`,
+      },
+      500
+    );
+  }
+});

@@ -1,0 +1,438 @@
+export type AdminPermissionKey =
+  | 'dashboard'
+  | 'users'
+  | 'payments'
+  | 'withdrawals'
+  | 'wallets'
+  | 'qr_upi'
+  | 'bookings'
+  | 'winners'
+  | 'notifications'
+  | 'campaigns'
+  | 'referrals'
+  | 'support'
+  | 'reports'
+  | 'apk_management'
+  | 'settings'
+  | 'sql_management';
+
+export type AdminPermissions = Record<AdminPermissionKey, boolean>;
+
+export type AdminRole = 'super_admin' | 'admin';
+
+export const VERIFIED_MERCHANT_UPI_ID = 'Q164166564@ybl';
+
+export const ADMIN_PERMISSION_META: {
+  key: AdminPermissionKey;
+  label: string;
+  description: string;
+}[] = [
+  { key: 'dashboard', label: 'Dashboard', description: 'View live KPIs, financial health, recent activity, and presence' },
+  { key: 'users', label: 'User Management', description: 'Inspect APK users, search IDs, add admin notes, activate/deactivate/suspend' },
+  { key: 'payments', label: 'Deposits', description: 'Verify UTR screenshots and atomically approve/reject deposit requests' },
+  { key: 'withdrawals', label: 'Withdrawals / Payouts', description: 'Review payout requests, record UTRs, complete or refund withdrawals' },
+  { key: 'wallets', label: 'Wallets & Ledger', description: 'Inspect wallet transaction ledger and perform audited adjustments' },
+  { key: 'qr_upi', label: 'QR & UPI Gateway', description: 'Manage QR code uploads, merchant UPI ID, limits, and instructions' },
+  { key: 'bookings', label: 'Bookings (180 Seats)', description: 'Manage 180-seat grid, view seat history, confirm or release seats' },
+  { key: 'winners', label: 'Winners', description: 'Create, edit, publish/unpublish winners & broadcast announcements' },
+  { key: 'notifications', label: 'Push Notifications', description: 'Compose targeted APK push broadcasts & inspect delivery results' },
+  { key: 'campaigns', label: 'Campaigns', description: 'Create, edit, activate/deactivate promotional banners & offers' },
+  { key: 'referrals', label: 'Referrals', description: 'Monitor referral invitations, rewards ledger & payout statuses' },
+  { key: 'support', label: 'Help Desk / Support', description: 'Assign tickets, reply to APK inquiries, and resolve issues' },
+  { key: 'reports', label: 'Reports & Export', description: 'Generate filtered financial/operational reports and export CSVs' },
+  { key: 'apk_management', label: 'APK Upload & Releases', description: 'Super Admin Only (enforced by database & Storage RLS)' },
+  { key: 'settings', label: 'App Settings', description: 'Configure global draw price, event status, limits & maintenance mode' },
+  { key: 'sql_management', label: 'SQL & Schema Inspector', description: 'Inspect live Supabase schema and review SQL migration proposals' },
+];
+
+export const FULL_ADMIN_PERMISSIONS: AdminPermissions = {
+  dashboard: true,
+  users: true,
+  payments: true,
+  withdrawals: true,
+  wallets: true,
+  qr_upi: true,
+  bookings: true,
+  winners: true,
+  notifications: true,
+  campaigns: true,
+  referrals: true,
+  support: true,
+  reports: true,
+  apk_management: true,
+  settings: true,
+  sql_management: true,
+};
+
+export const DEFAULT_SUBADMIN_PERMISSIONS: AdminPermissions = {
+  dashboard: false,
+  users: false,
+  payments: false,
+  withdrawals: false,
+  wallets: false,
+  qr_upi: false,
+  bookings: false,
+  winners: false,
+  notifications: false,
+  campaigns: false,
+  referrals: false,
+  support: false,
+  reports: false,
+  apk_management: false,
+  settings: false,
+  sql_management: false,
+};
+
+export interface AdminAccount {
+  id: string;
+  user_id?: string | null;
+  email: string;
+  full_name: string;
+  role: AdminRole;
+  is_active: boolean;
+  permissions: AdminPermissions;
+  created_by?: string | null;
+  created_at: string;
+  updated_at?: string;
+  last_login_at?: string | null;
+}
+
+export interface AdminActivityLog {
+  id: string;
+  admin_email: string;
+  admin_name?: string | null;
+  admin_role: AdminRole;
+  action: string;
+  module: string;
+  target_id?: string | null;
+  details: string;
+  before_data?: Record<string, unknown> | null;
+  after_data?: Record<string, unknown> | null;
+  result?: 'success' | 'error';
+  error_message?: string | null;
+  client_info?: string | null;
+  created_at: string;
+}
+
+export type AuthenticatorAssuranceLevel = 'aal1' | 'aal2';
+
+export interface MfaFactorSummary {
+  id: string;
+  friendlyName: string;
+  factorType: string;
+  status: 'verified' | 'unverified';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MfaRecoveryCodesStatus {
+  supported: boolean;
+  configured: boolean;
+  total: number;
+  remaining: number;
+  disabledReason?: string;
+}
+
+export interface MfaAssuranceStatus {
+  currentLevel: AuthenticatorAssuranceLevel | null;
+  nextLevel: AuthenticatorAssuranceLevel | null;
+  verifiedTotpFactors: MfaFactorSummary[];
+  unverifiedTotpFactors: MfaFactorSummary[];
+  allFactors: MfaFactorSummary[];
+  recoveryCodes: MfaRecoveryCodesStatus;
+  lastMfaVerifiedAt?: number | null;
+  lastPasswordVerifiedAt?: number | null;
+}
+
+export interface AdminMfaOverview {
+  userId: string;
+  hasVerifiedTotp: boolean;
+  verifiedTotpCount: number;
+  unverifiedCount: number;
+  factors: MfaFactorSummary[];
+}
+
+export interface AuthenticatedAdminContext {
+  email: string;
+  userId: string;
+  fullName: string;
+  role: AdminRole;
+  permissions: AdminPermissions;
+  isActive: boolean;
+  roleSource: string;
+  sessionExpiresAt: number;
+  aal: AuthenticatorAssuranceLevel;
+  mfaVerifiedAt?: number;
+}
+
+export type UserActivityState = 'online' | 'active' | 'inactive' | 'deactivated' | 'suspended';
+
+export interface UserProfile {
+  id: string;
+  customer_id?: string;
+  email?: string;
+  phone?: string;
+  full_name?: string;
+  wallet_balance: number;
+  total_earning?: number;
+  bonus_balance?: number;
+  is_blocked: boolean;
+  is_deactivated?: boolean;
+  account_status?: UserActivityState;
+  admin_notes?: string;
+  referral_code?: string;
+  referred_by?: string;
+  auth_user_id?: string | null;
+  role?: string;
+  created_at: string;
+  last_login_at?: string;
+  last_active_at?: string;
+  heartbeat_source?: string;
+  is_online?: boolean;
+  wallet_balance_available?: boolean;
+  bonus_balance_available?: boolean;
+  referral_code_available?: boolean;
+  auth_user_id_available?: boolean;
+  presence_available?: boolean;
+}
+
+export interface SeatBooking {
+  id: string;
+  seat_number: number; // 1 to 180
+  user_id: string;
+  customer_id?: string;
+  user_name?: string;
+  user_phone?: string;
+  amount: number;
+  status: 'confirmed' | 'pending' | 'cancelled' | 'expired' | 'rejected';
+  booking_date: string;
+  utr_reference?: string;
+  sender_upi_id?: string;
+  qr_payload?: string;
+  proof_image_base64?: string;
+  png_uploaded_at?: string;
+  payment_submitted_at?: string;
+  expires_at?: string;
+  confirmed_count_for_seat?: number;
+  payment_method?: string;
+  notes?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface Winner {
+  id: string;
+  draw_month: string; // e.g. "November 2026"
+  seat_number: number;
+  booking_id?: string | null;
+  user_id: string;
+  user_name: string;
+  user_phone?: string;
+  prize_title: string;
+  prize_amount: number;
+  winner_date?: string;
+  is_published: boolean;
+  published_at?: string;
+  broadcast_status?: 'not_sent' | 'queued' | 'sent' | 'failed';
+  broadcast_error?: string | null;
+  broadcast_at?: string | null;
+  created_at: string;
+}
+
+export type PaymentStatus = 'pending' | 'approved' | 'processing' | 'completed' | 'rejected';
+
+export interface PaymentTransaction {
+  id: string;
+  user_id: string;
+  customer_id?: string;
+  seat_number?: number;
+  user_name?: string;
+  user_phone?: string;
+  type: 'deposit' | 'withdrawal' | 'booking' | 'bonus' | 'refund';
+  amount: number;
+  utr_id?: string;
+  upi_id?: string;
+  bank_account?: string;
+  ifsc_code?: string;
+  account_holder?: string;
+  payout_destination_masked?: string;
+  payout_reference?: string;
+  payment_method?: string;
+  screenshot_url?: string;
+  source_table?: string;
+  status: PaymentStatus;
+  admin_notes?: string;
+  rejection_reason?: string;
+  verified_by?: string;
+  verified_at?: string;
+  processed_at?: string;
+  duplicate_utr_count?: number;
+  seat_confirmed_count?: number;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  user_id: string;
+  user_name?: string;
+  user_phone?: string;
+  type: 'credit' | 'debit' | 'deposit' | 'withdrawal' | 'booking' | 'refund' | 'bonus' | 'referral';
+  amount: number;
+  balance_before?: number | null;
+  balance_after?: number | null;
+  description: string;
+  reference_id?: string | null;
+  admin_email?: string | null;
+  created_at: string;
+}
+
+export interface PaymentQrSettings {
+  id: string;
+  upi_id: string;
+  payee_name: string;
+  qr_image_url: string;
+  payment_instructions?: string;
+  supported_methods?: string[];
+  min_deposit?: number;
+  max_deposit?: number;
+  preset_amounts?: number[];
+  is_active: boolean;
+  updated_by?: string;
+  updated_at: string;
+}
+
+export interface Campaign {
+  id: string;
+  title: string;
+  description: string;
+  banner_url?: string;
+  discount_percentage?: number;
+  target_audience?: 'all' | 'active' | 'inactive' | 'booked_users';
+  start_date: string;
+  end_date: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface ReferralRecord {
+  id: string;
+  referrer_id: string;
+  referrer_name?: string;
+  referrer_phone?: string;
+  referred_user_id: string;
+  referred_user_name?: string;
+  referred_user_phone?: string;
+  reward_amount: number;
+  status: 'pending' | 'paid' | 'cancelled';
+  created_at: string;
+  paid_at?: string;
+}
+
+export interface AppNotification {
+  id: string;
+  title: string;
+  message: string;
+  notification_type?: 'general' | 'winner' | 'payment' | 'update' | 'promo' | 'alert';
+  target_audience: 'all' | 'active_users' | 'inactive_users' | 'booked_users' | 'winners' | 'selected';
+  target_user_ids?: string[];
+  scheduled_at?: string | null;
+  delivery_status?: 'queued' | 'sent' | 'partial' | 'failed';
+  failed_count?: number;
+  failed_reason?: string | null;
+  sent_by: string;
+  sent_at: string;
+  delivery_count?: number;
+}
+
+export interface SupportTicketReply {
+  sender_role: 'admin' | 'user';
+  sender_email?: string;
+  message: string;
+  status?: string;
+  created_at: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  user_id: string;
+  user_name?: string;
+  user_phone?: string;
+  subject: string;
+  message: string;
+  attachment_url?: string;
+  priority: 'low' | 'medium' | 'high';
+  status: 'open' | 'in_progress' | 'resolved';
+  admin_reply?: string;
+  reply_history?: SupportTicketReply[];
+  assigned_admin?: string;
+  replied_at?: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface AppSettings {
+  id: string;
+  seat_price: number; // e.g. 500
+  total_seats: number; // 180
+  event_status: 'open' | 'closed' | 'completed';
+  draw_date?: string;
+  min_deposit: number;
+  max_deposit?: number;
+  min_withdrawal: number;
+  referral_bonus: number;
+  support_whatsapp: string;
+  support_phone: string;
+  is_maintenance_mode: boolean;
+}
+
+export type QueryStatus = 'loading' | 'success' | 'empty' | 'error' | 'unconfigured';
+
+export interface FeatureQueryResult<T> {
+  data: T;
+  status: QueryStatus;
+  error: string | null;
+  tableProbed: string;
+  rowCount: number;
+  detectedColumns: string[];
+  httpStatus?: number;
+  queryDurationMs?: number;
+  diagnosticNote?: string;
+}
+
+export interface OpenApiTableSchema {
+  name: string;
+  columns: string[];
+  requiredColumns: string[];
+  rowCount?: number;
+  accessible?: boolean;
+  error?: string;
+}
+
+export interface SchemaRequirementCheck {
+  table: string;
+  purpose: string;
+  status: 'exists' | 'partial' | 'missing' | 'rls_denied';
+  existingColumns: string[];
+  missingColumns: string[];
+  rowCount: number;
+  error?: string;
+}
+
+export interface FullSchemaInspectionReport {
+  inspectedAt: string;
+  projectUrl: string;
+  projectRef: string;
+  isConnected: boolean;
+  openApiTableCount: number;
+  requirements: SchemaRequirementCheck[];
+  existingBuckets: string[];
+  missingBuckets: string[];
+  rpcChecks: {
+    name: string;
+    exists: boolean;
+    note: string;
+  }[];
+  preservedMerchantUpi: string;
+}

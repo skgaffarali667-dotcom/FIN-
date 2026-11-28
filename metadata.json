@@ -1,0 +1,6 @@
+{
+  "name": "FINVOYAGE APK Portal",
+  "description": "Official APK update and download distribution portal for the FINVOYAGE Android application.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
