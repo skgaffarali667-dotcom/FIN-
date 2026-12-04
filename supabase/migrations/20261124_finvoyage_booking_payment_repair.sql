@@ -9,7 +9,7 @@
 --     20261124_01_rbac_booking_wallet_atomic_rpcs.sql (approve/reject/release).
 -- TARGET PROJECT: https://qpotumngfypjpaazbdgz.supabase.co
 -- SUPER ADMIN   : skimraiali786@gmail.com (and configured FINVOYAGE Super Admins)
--- ANDROID PKG   : in.finvoyage.app
+-- ANDROID PKG   : com.aistudio.finvoyage.bktix
 --
 -- VERIFIED LIVE BASE TABLES & EXACT COLUMNS:
 --   • public.admin_users        : id (text), identifier (text), full_name, password_hash,
@@ -202,7 +202,7 @@ CREATE TABLE IF NOT EXISTS public.admin_activity_logs (
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_created ON public.admin_activity_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_module ON public.admin_activity_logs(module);
 
--- Verified Super Admin check (requires AAL2 MFA + matches admin_users.identifier; NEVER trusts user_metadata)
+-- Verified Super Admin check (requires AAL2 MFA + active admin_users row or non-disabled server app_metadata — NEVER user_metadata or hardcoded email bypass)
 CREATE OR REPLACE FUNCTION public.is_super_admin()
 RETURNS boolean
 LANGUAGE sql
@@ -212,14 +212,14 @@ SET search_path = public
 AS $$
   SELECT (
     coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users d
+      WHERE lower(d.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        AND coalesce(d.is_active, true) = false
+    )
     AND (
-      lower(coalesce(auth.jwt() ->> 'email', '')) IN (
-        'skimraiali786@gmail.com',
-        'finvoyage2026@gmail.com',
-        'skgaffarali667@gmail.com',
-        'admin@finvoyage.in'
-      )
-      OR coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
+      coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
       OR EXISTS (
         SELECT 1
         FROM public.admin_users a

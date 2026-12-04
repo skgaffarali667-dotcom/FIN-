@@ -28,7 +28,7 @@ export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView }) =>
             </p>
             <div className="flex items-center gap-2 text-slate-400">
               <ShieldCheck className="w-4 h-4 text-emerald-600" />
-              <span>Package ID: <code className="font-mono text-slate-700">in.finvoyage.app</code></span>
+              <span>Package ID: <code className="font-mono text-slate-700">com.aistudio.finvoyage.bktix</code></span>
             </div>
           </div>
 

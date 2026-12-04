@@ -127,18 +127,19 @@ Deno.serve(async (req: Request) => {
   const cleanDigits = digitsOnly(rawMobile);
   const last10 = cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits;
 
-  if (last10.length < 10 || !plainPassword) {
+  if (!/^\d{10}$/.test(last10) || !plainPassword) {
     return jsonResponse({ error: 'Valid 10-digit mobile number and password are required.' }, 400);
   }
 
   const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
-  // Locate existing user in public.fundora_users without mutating password_hash or balances
+  // Locate existing user in public.fundora_users using sanitized numeric digits only (prevents PostgREST filter injection)
+  const last4 = last10.slice(-4);
   const { data: candidates, error: lookupErr } = await serviceClient
     .from('fundora_users')
     .select('id, mobile, full_name, password_hash, is_active, is_blocked, is_deactivated, auth_user_id, role')
-    .or(`mobile.eq.${rawMobile},mobile.ilike.%${last10}`)
-    .limit(10);
+    .or(`mobile.eq.${last10},mobile.ilike.%${last10},mobile.ilike.%${last4}`)
+    .limit(25);
 
   if (lookupErr) {
     return jsonResponse({ error: `User lookup failed: ${lookupErr.message}` }, 500);

@@ -43,7 +43,7 @@ function normalizeReleaseRow(row: Record<string, any>): AppRelease {
     sha256_checksum: String(row.sha256_checksum || ''),
     min_android_version: String(row.min_android_version || 'Android 8.0 (API 26)'),
     architecture: String(row.architecture || 'Universal (arm64-v8a, armeabi-v7a)'),
-    package_name: String(row.package_name || 'in.finvoyage.app'),
+    package_name: String(row.package_name || 'com.aistudio.finvoyage.bktix'),
     is_published: Boolean(row.is_published),
     is_latest: Boolean(row.is_latest),
     is_mandatory: Boolean(row.is_mandatory),
@@ -424,8 +424,8 @@ export async function createReleaseRecord(
   if (!Number.isInteger(releaseData.version_code) || releaseData.version_code <= 0) {
     throw new Error('Version Code must be a positive integer.');
   }
-  if (releaseData.package_name !== 'in.finvoyage.app') {
-    throw new Error('Invalid APK package name. Expected "in.finvoyage.app".');
+  if (releaseData.package_name !== 'com.aistudio.finvoyage.bktix') {
+    throw new Error('Invalid APK package name. Expected "com.aistudio.finvoyage.bktix".');
   }
   if (!/^[a-f0-9]{64}$/i.test(releaseData.sha256_checksum || '')) {
     throw new Error('Invalid SHA-256 checksum format. Must be a 64-character hex digest.');
@@ -688,7 +688,7 @@ export async function deleteRelease(id: string, storagePath?: string): Promise<v
 
 /**
  * Queries the exact Android Update API payload from Supabase (RPC -> View -> Table fallback)
- * so Admins can inspect live JSON responses served to in.finvoyage.app.
+ * so Admins can inspect live JSON responses served to com.aistudio.finvoyage.bktix.
  */
 export async function fetchLatestAndroidReleaseApiPreview(): Promise<{
   payload: AndroidLatestReleasePayload | null;
@@ -708,7 +708,7 @@ export async function fetchLatestAndroidReleaseApiPreview(): Promise<{
     rpc: baseUrl ? `${baseUrl}/rest/v1/rpc/get_latest_apk_release` : '',
     view: baseUrl ? `${baseUrl}/rest/v1/latest_apk_release?select=*&limit=1` : '',
     rest: baseUrl
-      ? `${baseUrl}/rest/v1/app_releases?is_published=eq.true&order=is_latest.desc,version_code.desc&limit=1`
+      ? `${baseUrl}/rest/v1/app_releases?package_name=eq.com.aistudio.finvoyage.bktix&is_published=eq.true&order=is_latest.desc,version_code.desc&limit=1`
       : '',
   };
 
@@ -762,16 +762,20 @@ export async function fetchLatestAndroidReleaseApiPreview(): Promise<{
       if (!error && data) {
         return {
           payload: {
+            id: data.id ? String(data.id) : undefined,
             version_name: String(data.version_name),
             version_code: Number(data.version_code),
             release_title: String(data.release_title || `FINVOYAGE v${data.version_name}`),
             release_notes: String(data.release_notes || ''),
             apk_download_url: String(data.apk_download_url),
             file_size_bytes: Number(data.file_size_bytes || 0),
+            min_android_version: data.min_android_version
+              ? String(data.min_android_version)
+              : 'Android 8.0 (API 26)',
             force_update: Boolean(data.force_update),
             release_date: String(data.release_date),
             sha256_checksum: String(data.sha256_checksum || ''),
-            package_name: String(data.package_name || 'in.finvoyage.app'),
+            package_name: String(data.package_name || 'com.aistudio.finvoyage.bktix'),
           },
           source: 'view',
           endpoints,
@@ -796,6 +800,7 @@ export async function fetchLatestAndroidReleaseApiPreview(): Promise<{
     const { data, error } = await supabase
       .from('app_releases')
       .select('*')
+      .eq('package_name', 'com.aistudio.finvoyage.bktix')
       .eq('is_published', true)
       .order('is_latest', { ascending: false })
       .order('version_code', { ascending: false })
@@ -829,6 +834,7 @@ export async function fetchLatestAndroidReleaseApiPreview(): Promise<{
         release_notes: row.release_notes,
         apk_download_url: row.apk_download_url,
         file_size_bytes: row.file_size_bytes,
+        min_android_version: row.min_android_version,
         force_update: row.is_mandatory,
         release_date: row.created_at,
         sha256_checksum: row.sha256_checksum,

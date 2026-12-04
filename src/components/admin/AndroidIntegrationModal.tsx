@@ -35,7 +35,7 @@ export const AndroidIntegrationModal: React.FC<AndroidIntegrationModalProps> = (
     setTimeout(() => setCopiedTab(null), 2000);
   };
 
-  const CHECKER_CODE = `package in.finvoyage.app.updater
+  const CHECKER_CODE = `package com.aistudio.finvoyage.bktix.updater
 
 import android.content.Context
 import android.os.Build
@@ -48,12 +48,14 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 data class AppUpdateInfo(
+    val id: String,
     val versionName: String,
     val versionCode: Int,
     val releaseTitle: String,
     val releaseNotes: String,
     val apkDownloadUrl: String,
     val fileSizeBytes: Long,
+    val minAndroidVersion: String,
     val sha256Checksum: String,
     val forceUpdate: Boolean,
     val releaseDate: String,
@@ -82,7 +84,7 @@ object FinvoyageUpdateChecker {
 
             // 1. Primary Hardened RPC Endpoint
             val jsonObj = fetchLatestJsonObject("$SUPABASE_URL/rest/v1/rpc/get_latest_apk_release")
-                ?: fetchLatestFromTable("$SUPABASE_URL/rest/v1/app_releases?is_published=eq.true&order=is_latest.desc,version_code.desc&limit=1")
+                ?: fetchLatestFromTable("$SUPABASE_URL/rest/v1/app_releases?package_name=eq.com.aistudio.finvoyage.bktix&is_published=eq.true&order=is_latest.desc,version_code.desc&limit=1")
                 ?: return@withContext null
 
             val remoteVersionCode = jsonObj.optInt("version_code", 0)
@@ -97,16 +99,18 @@ object FinvoyageUpdateChecker {
             }
 
             return@withContext AppUpdateInfo(
+                id = jsonObj.optString("id", ""),
                 versionName = versionName,
                 versionCode = remoteVersionCode,
                 releaseTitle = jsonObj.optString("release_title", "FINVOYAGE v$versionName"),
                 releaseNotes = jsonObj.optString("release_notes", ""),
                 apkDownloadUrl = downloadUrl,
                 fileSizeBytes = jsonObj.optLong("file_size_bytes", 0L),
+                minAndroidVersion = jsonObj.optString("min_android_version", "Android 8.0 (API 26)"),
                 sha256Checksum = jsonObj.optString("sha256_checksum", ""),
                 forceUpdate = jsonObj.optBoolean("force_update", jsonObj.optBoolean("is_mandatory", false)),
                 releaseDate = jsonObj.optString("release_date", jsonObj.optString("created_at", "")),
-                packageName = jsonObj.optString("package_name", "in.finvoyage.app")
+                packageName = jsonObj.optString("package_name", "com.aistudio.finvoyage.bktix")
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to check for updates: \${e.message}", e)
@@ -157,11 +161,13 @@ object FinvoyageUpdateChecker {
     }
 }`;
 
-  const INSTALLER_CODE = `package in.finvoyage.app.updater
+  const INSTALLER_CODE = `package com.aistudio.finvoyage.bktix.updater
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -177,6 +183,8 @@ import java.net.URL
 import java.security.MessageDigest
 
 object ApkInstallManager {
+    private const val SUPABASE_URL = "${supabaseUrl}"
+    private const val SUPABASE_ANON_KEY = "${anonKey}"
 
     fun showUpdateDialog(activity: Activity, updateInfo: AppUpdateInfo) {
         val sizeMb = String.format("%.1f MB", updateInfo.fileSizeBytes / (1024.0 * 1024.0))
@@ -245,6 +253,17 @@ object ApkInstallManager {
                     }
                 }
 
+                // 3. Signing certificate verification against currently installed package
+                if (!verifyApkSigningCertificate(activity, apkFile)) {
+                    apkFile.delete()
+                    throw SecurityException("APK signing certificate mismatch! Installation aborted.")
+                }
+
+                // 4. Record verified download counter in Supabase
+                if (updateInfo.id.isNotBlank()) {
+                    recordDownloadCount(updateInfo.id)
+                }
+
                 withContext(Dispatchers.Main) {
                     progressDialog.dismiss()
                     promptInstall(activity, apkFile)
@@ -290,6 +309,56 @@ object ApkInstallManager {
 
         activity.startActivity(installIntent)
     }
+
+    @Suppress("DEPRECATION")
+    private fun verifyApkSigningCertificate(context: Context, apkFile: File): Boolean {
+        val pm = context.packageManager
+        val installedSigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                .signingInfo?.apkContentsSigners
+        } else {
+            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES).signatures
+        } ?: return false
+
+        val archiveFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, archiveFlags) ?: return false
+        if (archiveInfo.packageName != context.packageName) return false
+
+        val archiveSigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archiveInfo.signingInfo?.apkContentsSigners
+        } else {
+            archiveInfo.signatures
+        } ?: return false
+
+        val installedHashes = installedSigs.map { sha256Cert(it.toByteArray()) }.toSet()
+        return archiveSigs.any { sha256Cert(it.toByteArray()) in installedHashes }
+    }
+
+    private fun sha256Cert(bytes: ByteArray): String {
+        return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun recordDownloadCount(releaseId: String) {
+        try {
+            val conn = (URL("$SUPABASE_URL/rest/v1/rpc/increment_release_downloads").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("apikey", SUPABASE_ANON_KEY)
+                setRequestProperty("Authorization", "Bearer $SUPABASE_ANON_KEY")
+                setRequestProperty("Content-Type", "application/json")
+                doOutput = true
+                connectTimeout = 5000
+                readTimeout = 5000
+            }
+            conn.outputStream.use { it.write("""{"release_id":"$releaseId"}""".toByteArray()) }
+            conn.responseCode
+        } catch (_: Exception) {
+            // non-fatal telemetry
+        }
+    }
 }`;
 
   const MANIFEST_CODE = `<!-- 1. Add permissions in your AndroidManifest.xml -->
@@ -314,8 +383,8 @@ object ApkInstallManager {
 </paths>`;
 
   const USAGE_CODE = `// In your MainActivity.kt onCreate() method:
-import in.finvoyage.app.updater.FinvoyageUpdateChecker
-import in.finvoyage.app.updater.ApkInstallManager
+import com.aistudio.finvoyage.bktix.updater.FinvoyageUpdateChecker
+import com.aistudio.finvoyage.bktix.updater.ApkInstallManager
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
@@ -349,7 +418,7 @@ class MainActivity : AppCompatActivity() {
                 Android APK Update Integration Guide
               </h3>
               <p className="text-xs text-slate-500">
-                Kotlin integration snippet for your separate <code className="font-mono">in.finvoyage.app</code> Android project.
+                Kotlin integration snippet for your separate <code className="font-mono">com.aistudio.finvoyage.bktix</code> Android project.
               </p>
             </div>
           </div>

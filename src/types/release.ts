@@ -11,7 +11,7 @@ export interface AppRelease {
   sha256_checksum: string;     // SHA-256 hex string
   min_android_version: string; // e.g. "Android 8.0 (API 26)"
   architecture: string;        // e.g. "Universal (arm64-v8a, armeabi-v7a)"
-  package_name: string;        // "in.finvoyage.app"
+  package_name: string;        // "com.aistudio.finvoyage.bktix"
   is_published: boolean;       // public users only see active/published releases
   is_latest: boolean;          // marquee release
   is_mandatory: boolean;       // force update flag (Yes/No)
@@ -29,6 +29,7 @@ export interface AndroidLatestReleasePayload {
   release_notes: string;
   apk_download_url: string;
   file_size_bytes: number;
+  min_android_version?: string;
   force_update: boolean;
   release_date: string;
   sha256_checksum: string;

@@ -1,17 +1,32 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
-
-const DESIGNATED_SUPER_ADMINS = new Set([
-  'skimraiali786@gmail.com',
-  'finvoyage2026@gmail.com',
-  'skgaffarali667@gmail.com',
-  'admin@finvoyage.in',
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  'https://update.finvoyage.in',
+  'https://www.update.finvoyage.in',
+  'https://finvoyage.in',
+  'https://www.finvoyage.in',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
 ]);
+
+function buildCorsHeaders(req: Request): Record<string, string> {
+  const origin = (req.headers.get('Origin') || '').trim();
+  const extraOrigins = (Deno.env.get('ADMIN_ALLOWED_ORIGINS') || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  const isTrusted =
+    DEFAULT_ALLOWED_ORIGINS.has(origin) ||
+    extraOrigins.includes(origin) ||
+    /^https:\/\/[a-z0-9-]+\.scf\.usercontent\.goog$/i.test(origin);
+
+  return {
+    'Access-Control-Allow-Origin': isTrusted ? origin : 'https://update.finvoyage.in',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Vary': 'Origin',
+  };
+}
 
 const PERMISSION_KEYS = [
   'dashboard',
@@ -87,14 +102,14 @@ async function findAuthUserByEmail(
   }
 }
 
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-  });
-}
-
 Deno.serve(async (req: Request) => {
+  const corsHeaders = buildCorsHeaders(req);
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -141,30 +156,33 @@ Deno.serve(async (req: Request) => {
   const callerEmail = (callerData.user.email || '').toLowerCase().trim();
   const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
-  // Verify caller is an active Super Admin
-  let isSuperAdmin =
-    DESIGNATED_SUPER_ADMINS.has(callerEmail) ||
-    callerData.user.app_metadata?.role === 'super_admin';
+  // Verify caller is an active Super Admin (no hardcoded email bypass; disabled DB rows are always rejected)
+  let isSuperAdmin = false;
+  let explicitlyDisabled = false;
 
-  if (!isSuperAdmin && callerEmail) {
+  if (callerEmail) {
     const { data: callerAdminRow } = await serviceClient
       .from('admin_users')
       .select('role, is_active')
       .ilike('identifier', callerEmail)
       .maybeSingle();
 
-    if (
-      callerAdminRow &&
-      callerAdminRow.is_active !== false &&
-      String(callerAdminRow.role || '').toLowerCase() === 'super_admin'
-    ) {
-      isSuperAdmin = true;
+    if (callerAdminRow) {
+      if (callerAdminRow.is_active === false) {
+        explicitlyDisabled = true;
+      } else if (String(callerAdminRow.role || '').toLowerCase() === 'super_admin') {
+        isSuperAdmin = true;
+      }
     }
   }
 
-  if (!isSuperAdmin) {
+  if (!explicitlyDisabled && !isSuperAdmin && callerData.user.app_metadata?.role === 'super_admin') {
+    isSuperAdmin = true;
+  }
+
+  if (!isSuperAdmin || explicitlyDisabled) {
     return jsonResponse(
-      { error: 'Forbidden: Only verified Super Admins can provision admin accounts.' },
+      { error: 'Forbidden: Only active verified Super Admins can provision admin accounts.' },
       403
     );
   }
@@ -192,13 +210,6 @@ Deno.serve(async (req: Request) => {
 
   if (!cleanEmail || !cleanEmail.includes('@')) {
     return jsonResponse({ error: 'Valid admin email address is required.' }, 400);
-  }
-
-  if (DESIGNATED_SUPER_ADMINS.has(cleanEmail) && requestedRole !== 'super_admin') {
-    return jsonResponse(
-      { error: 'Designated Super Admin accounts cannot be created as Sub-Admin.' },
-      400
-    );
   }
 
   if (initialPassword && initialPassword.length < 8) {

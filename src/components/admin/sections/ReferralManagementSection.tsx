@@ -40,6 +40,14 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
 
   useEffect(() => {
     loadReferrals();
+    const handleRealtime = (event: Event) => {
+      const table = (event as CustomEvent<{ table?: string }>).detail?.table;
+      if (table === 'referrals') {
+        loadReferrals();
+      }
+    };
+    window.addEventListener('finvoyage:realtime', handleRealtime);
+    return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, []);
 
   const referrals = referralsResult?.data || [];

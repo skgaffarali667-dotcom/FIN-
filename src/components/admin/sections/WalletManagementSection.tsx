@@ -46,9 +46,16 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
   };
 
   useEffect(() => {
-    if (subTab === 'ledger') {
-      loadLedger();
-    }
+    if (subTab !== 'ledger') return;
+    loadLedger();
+    const handleRealtime = (event: Event) => {
+      const table = (event as CustomEvent<{ table?: string }>).detail?.table;
+      if (table === 'wallet_transactions') {
+        loadLedger();
+      }
+    };
+    window.addEventListener('finvoyage:realtime', handleRealtime);
+    return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, [subTab]);
 
   const walletColumnsAvailable =

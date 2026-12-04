@@ -47,14 +47,14 @@ SET search_path = public
 AS $$
   SELECT (
     coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users d
+      WHERE lower(d.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        AND coalesce(d.is_active, true) = false
+    )
     AND (
-      lower(coalesce(auth.jwt() ->> 'email', '')) IN (
-        'skimraiali786@gmail.com',
-        'finvoyage2026@gmail.com',
-        'skgaffarali667@gmail.com',
-        'admin@finvoyage.in'
-      )
-      OR coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
+      coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
       OR EXISTS (
         SELECT 1
         FROM public.admin_users a

@@ -309,34 +309,10 @@ export async function verifyUserAdminRole(user: User): Promise<{
   const displayName =
     String(user.user_metadata?.full_name || user.email?.split('@')[0] || 'Administrator');
 
-  // 1. Designated Super Admins can never be downgraded
-  if (isDesignatedSuperAdminEmail(emailLower)) {
-    return {
-      isAdmin: true,
-      role: 'super_admin',
-      permissions: { ...FULL_ADMIN_PERMISSIONS },
-      isActive: true,
-      fullName: displayName,
-      roleSource: 'designated_super_admin',
-    };
-  }
-
-  // 2. Trusted server-set app_metadata super_admin claim
-  if (user.app_metadata?.role === 'super_admin') {
-    return {
-      isAdmin: true,
-      role: 'super_admin',
-      permissions: { ...FULL_ADMIN_PERMISSIONS },
-      isActive: true,
-      fullName: displayName,
-      roleSource: 'auth.app_metadata(super_admin)',
-    };
-  }
-
   const supabase = getSupabase();
   const exposedSchema = await getExposedSchemaForAuth();
 
-  // 3. Authoritative public.admin_users check (uses verified `identifier` column; enforces is_active & granular permissions)
+  // 1. Authoritative public.admin_users check FIRST (uses verified `identifier` column; enforces is_active & granular permissions)
   if (supabase && (!exposedSchema || exposedSchema.has('admin_users'))) {
     try {
       const adminCols = exposedSchema?.get('admin_users') || [];
@@ -393,8 +369,20 @@ export async function verifyUserAdminRole(user: User): Promise<{
         }
       }
     } catch {
-      // Table might not exist yet; continue to fallbacks
+      // Table might not exist yet; continue to server-signed claim fallback
     }
+  }
+
+  // 2. Trusted server-set app_metadata super_admin claim (only when not disabled in admin_users)
+  if (user.app_metadata?.role === 'super_admin') {
+    return {
+      isAdmin: true,
+      role: 'super_admin',
+      permissions: { ...FULL_ADMIN_PERMISSIONS },
+      isActive: true,
+      fullName: displayName,
+      roleSource: 'auth.app_metadata(super_admin)',
+    };
   }
 
   if (!supabase) {

@@ -44,6 +44,14 @@ export const HelpDeskSection: React.FC<HelpDeskSectionProps> = ({ currentAdminEm
 
   useEffect(() => {
     loadTickets();
+    const handleRealtime = (event: Event) => {
+      const table = (event as CustomEvent<{ table?: string }>).detail?.table;
+      if (table === 'support_tickets') {
+        loadTickets();
+      }
+    };
+    window.addEventListener('finvoyage:realtime', handleRealtime);
+    return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, []);
 
   const loadTickets = async () => {
@@ -60,6 +68,9 @@ export const HelpDeskSection: React.FC<HelpDeskSectionProps> = ({ currentAdminEm
         setAssigneeInput(target.assigned_admin || currentAdminEmail || '');
         return target;
       });
+    } else {
+      setSelectedTicket(null);
+      setAssigneeInput(currentAdminEmail || '');
     }
     setIsLoading(false);
   };

@@ -92,7 +92,7 @@ ALTER TABLE public.admin_activity_logs ADD COLUMN IF NOT EXISTS client_info text
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_created ON public.admin_activity_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_module ON public.admin_activity_logs(module);
 
--- Verified Super Admin Check (requires AAL2 MFA + matches email claim, app_metadata, or active admin_users super_admin row)
+-- Verified Super Admin Check (requires AAL2 MFA + active admin_users row or non-disabled server app_metadata — NEVER user_metadata or hardcoded email bypass)
 CREATE OR REPLACE FUNCTION public.is_super_admin()
 RETURNS boolean
 LANGUAGE sql
@@ -102,14 +102,14 @@ SET search_path = public
 AS $$
   SELECT (
     coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users d
+      WHERE lower(d.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        AND coalesce(d.is_active, true) = false
+    )
     AND (
-      lower(coalesce(auth.jwt() ->> 'email', '')) IN (
-        'skimraiali786@gmail.com',
-        'finvoyage2026@gmail.com',
-        'skgaffarali667@gmail.com',
-        'admin@finvoyage.in'
-      )
-      OR coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
+      coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
       OR EXISTS (
         SELECT 1
         FROM public.admin_users a

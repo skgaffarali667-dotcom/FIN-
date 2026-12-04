@@ -1,23 +1,31 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
-
-const DESIGNATED_SUPER_ADMINS = new Set([
-  'skimraiali786@gmail.com',
-  'finvoyage2026@gmail.com',
-  'skgaffarali667@gmail.com',
-  'admin@finvoyage.in',
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  'https://update.finvoyage.in',
+  'https://www.update.finvoyage.in',
+  'https://finvoyage.in',
+  'https://www.finvoyage.in',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
 ]);
 
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-  });
+function buildCorsHeaders(req: Request): Record<string, string> {
+  const origin = (req.headers.get('Origin') || '').trim();
+  const extraOrigins = (Deno.env.get('ADMIN_ALLOWED_ORIGINS') || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  const isTrusted =
+    DEFAULT_ALLOWED_ORIGINS.has(origin) ||
+    extraOrigins.includes(origin) ||
+    /^https:\/\/[a-z0-9-]+\.scf\.usercontent\.goog$/i.test(origin);
+
+  return {
+    'Access-Control-Allow-Origin': isTrusted ? origin : 'https://update.finvoyage.in',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Vary': 'Origin',
+  };
 }
 
 function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
@@ -109,6 +117,13 @@ async function getGoogleAccessToken(serviceAccount: {
 }
 
 Deno.serve(async (req: Request) => {
+  const corsHeaders = buildCorsHeaders(req);
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -156,30 +171,37 @@ Deno.serve(async (req: Request) => {
   const callerEmail = (callerData.user.email || '').toLowerCase().trim();
   const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
-  // Verify caller has notifications permission or Super Admin privileges
-  let authorized =
-    DESIGNATED_SUPER_ADMINS.has(callerEmail) ||
-    callerData.user.app_metadata?.role === 'super_admin';
+  // Verify caller has notifications permission or active Super Admin privileges (no hardcoded email bypass)
+  let authorized = false;
+  let explicitlyDisabled = false;
 
-  if (!authorized && callerEmail) {
+  if (callerEmail) {
     const { data: adminRow } = await serviceClient
       .from('admin_users')
       .select('role, is_active, permissions')
       .ilike('identifier', callerEmail)
       .maybeSingle();
 
-    if (adminRow && adminRow.is_active !== false) {
-      const isSuper = String(adminRow.role || '').toLowerCase() === 'super_admin';
-      const perms = (adminRow.permissions || {}) as Record<string, boolean>;
-      if (isSuper || perms.notifications === true) {
-        authorized = true;
+    if (adminRow) {
+      if (adminRow.is_active === false) {
+        explicitlyDisabled = true;
+      } else {
+        const isSuper = String(adminRow.role || '').toLowerCase() === 'super_admin';
+        const perms = (adminRow.permissions || {}) as Record<string, boolean>;
+        if (isSuper || perms.notifications === true) {
+          authorized = true;
+        }
       }
     }
   }
 
-  if (!authorized) {
+  if (!explicitlyDisabled && !authorized && callerData.user.app_metadata?.role === 'super_admin') {
+    authorized = true;
+  }
+
+  if (!authorized || explicitlyDisabled) {
     return jsonResponse(
-      { error: 'Forbidden: Notifications permission required to trigger FCM push broadcasts.' },
+      { error: 'Forbidden: Active Notifications permission required to trigger FCM push broadcasts.' },
       403
     );
   }
@@ -345,8 +367,26 @@ Deno.serve(async (req: Request) => {
   const deliveryRows: Record<string, unknown>[] = [];
   const invalidTokenIds: string[] = [];
 
+  const resolveTargetScreen = (notifType: string): string => {
+    switch (notifType.toLowerCase()) {
+      case 'update':
+        return 'apk_update';
+      case 'winner':
+        return 'winners';
+      case 'payment':
+        return 'wallet';
+      case 'promo':
+        return 'campaigns';
+      default:
+        return 'notifications';
+    }
+  };
+
   for (const t of tokens) {
     try {
+      const notifType = String(notif.notification_type || 'general');
+      const resolvedTitle = notif.title || body.title || 'FINVOYAGE';
+      const resolvedMessage = notif.message || body.message || '';
       const fcmRes = await fetch(fcmUrl, {
         method: 'POST',
         headers: {
@@ -357,12 +397,15 @@ Deno.serve(async (req: Request) => {
           message: {
             token: t.fcm_token,
             notification: {
-              title: notif.title || body.title || 'FINVOYAGE',
-              body: notif.message || body.message || '',
+              title: resolvedTitle,
+              body: resolvedMessage,
             },
             data: {
               notification_id: String(notif.id),
-              notification_type: String(notif.notification_type || 'general'),
+              notification_type: notifType,
+              target_screen: resolveTargetScreen(notifType),
+              title: resolvedTitle,
+              body: resolvedMessage,
             },
             android: {
               priority: 'HIGH',

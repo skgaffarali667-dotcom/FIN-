@@ -517,7 +517,7 @@ CREATE TABLE IF NOT EXISTS public.app_releases (
   sha256_checksum text NOT NULL,
   min_android_version text NOT NULL DEFAULT 'Android 8.0 (API 26)',
   architecture text NOT NULL DEFAULT 'Universal (arm64-v8a, armeabi-v7a)',
-  package_name text NOT NULL DEFAULT 'in.finvoyage.app' CHECK (package_name = 'in.finvoyage.app'),
+  package_name text NOT NULL DEFAULT 'com.aistudio.finvoyage.bktix' CHECK (package_name = 'com.aistudio.finvoyage.bktix'),
   is_published boolean NOT NULL DEFAULT false,
   is_latest boolean NOT NULL DEFAULT false,
   is_mandatory boolean NOT NULL DEFAULT false,

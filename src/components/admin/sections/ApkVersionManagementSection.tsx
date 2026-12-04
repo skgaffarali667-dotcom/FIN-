@@ -201,7 +201,7 @@ export const ApkVersionManagementSection: React.FC<ApkVersionManagementSectionPr
               </span>
               <span aria-hidden="true" className="text-slate-300">·</span>
               <span className="text-xs font-mono text-slate-500">
-                in.finvoyage.app
+                com.aistudio.finvoyage.bktix
               </span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
@@ -437,7 +437,7 @@ export const ApkVersionManagementSection: React.FC<ApkVersionManagementSectionPr
                 Android Update API &amp; Live Endpoint Tester
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Live production Supabase endpoints connecting your Android app (<code className="font-mono font-bold text-blue-700">in.finvoyage.app</code>) to <code className="font-mono">update.finvoyage.in</code>.
+                Live production Supabase endpoints connecting your Android app (<code className="font-mono font-bold text-blue-700">com.aistudio.finvoyage.bktix</code>) to <code className="font-mono">update.finvoyage.in</code>.
               </p>
             </div>
             <button
@@ -468,7 +468,7 @@ export const ApkVersionManagementSection: React.FC<ApkVersionManagementSectionPr
                 label: '3. Direct Table Fallback Endpoint (GET)',
                 url:
                   apiPreview.endpoints.rest ||
-                  `${baseUrl}/rest/v1/app_releases?is_published=eq.true&order=is_latest.desc,version_code.desc&limit=1`,
+                  `${baseUrl}/rest/v1/app_releases?package_name=eq.com.aistudio.finvoyage.bktix&is_published=eq.true&order=is_latest.desc,version_code.desc&limit=1`,
               },
             ].map(ep => (
               <div

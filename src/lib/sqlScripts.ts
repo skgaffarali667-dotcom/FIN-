@@ -4,7 +4,7 @@
  * REVIEW ONLY — Do NOT auto-execute against production without Admin review.
  * Target Domain: update.finvoyage.in
  * Super Admin Account: skimraiali786@gmail.com (and configured Super Admins)
- * User Android APK Package: in.finvoyage.app
+ * User Android APK Package: com.aistudio.finvoyage.bktix
  *
  * SECURITY GUARANTEES:
  * 1. Never trusts mutable user_metadata for admin privileges; relies strictly on
@@ -91,7 +91,7 @@ ALTER TABLE public.admin_activity_logs ADD COLUMN IF NOT EXISTS client_info text
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_created ON public.admin_activity_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_module ON public.admin_activity_logs(module);
 
--- Verified Super Admin Check (requires AAL2 MFA + matches admin_users.identifier — NEVER user_metadata)
+-- Verified Super Admin Check (requires AAL2 MFA + active admin_users row or non-disabled server app_metadata — NEVER user_metadata or hardcoded email bypass)
 CREATE OR REPLACE FUNCTION public.is_super_admin()
 RETURNS boolean
 LANGUAGE sql
@@ -101,14 +101,14 @@ SET search_path = public
 AS $$
   SELECT (
     coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users d
+      WHERE lower(d.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        AND coalesce(d.is_active, true) = false
+    )
     AND (
-      lower(coalesce(auth.jwt() ->> 'email', '')) IN (
-        'skimraiali786@gmail.com',
-        'finvoyage2026@gmail.com',
-        'skgaffarali667@gmail.com',
-        'admin@finvoyage.in'
-      )
-      OR coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
+      coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
       OR EXISTS (
         SELECT 1
         FROM public.admin_users a
@@ -370,7 +370,7 @@ const APP_RELEASES_COLUMN_DEFINITIONS: { name: string; sql: string }[] = [
   { name: 'sha256_checksum', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS sha256_checksum text NOT NULL DEFAULT '';` },
   { name: 'min_android_version', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS min_android_version text NOT NULL DEFAULT 'Android 8.0 (API 26)';` },
   { name: 'architecture', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS architecture text NOT NULL DEFAULT 'Universal (arm64-v8a, armeabi-v7a)';` },
-  { name: 'package_name', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS package_name text NOT NULL DEFAULT 'in.finvoyage.app';` },
+  { name: 'package_name', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS package_name text NOT NULL DEFAULT 'com.aistudio.finvoyage.bktix';` },
   { name: 'is_published', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS is_published boolean NOT NULL DEFAULT false;` },
   { name: 'is_latest', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS is_latest boolean NOT NULL DEFAULT false;` },
   { name: 'is_mandatory', sql: `ALTER TABLE public.app_releases ADD COLUMN IF NOT EXISTS is_mandatory boolean NOT NULL DEFAULT false;` },
@@ -410,7 +410,7 @@ CREATE TABLE IF NOT EXISTS public.app_releases (
   sha256_checksum text NOT NULL CHECK (sha256_checksum ~ '^[a-fA-F0-9]{64}$'),
   min_android_version text NOT NULL DEFAULT 'Android 8.0 (API 26)',
   architecture text NOT NULL DEFAULT 'Universal (arm64-v8a, armeabi-v7a)',
-  package_name text NOT NULL DEFAULT 'in.finvoyage.app' CHECK (package_name = 'in.finvoyage.app'),
+  package_name text NOT NULL DEFAULT 'com.aistudio.finvoyage.bktix' CHECK (package_name = 'com.aistudio.finvoyage.bktix'),
   is_published boolean NOT NULL DEFAULT false,
   is_latest boolean NOT NULL DEFAULT false,
   is_mandatory boolean NOT NULL DEFAULT false,
@@ -421,8 +421,36 @@ CREATE TABLE IF NOT EXISTS public.app_releases (
   CONSTRAINT chk_latest_must_be_published CHECK (NOT (is_latest = true AND is_published = false))
 );
 
--- Safely add any missing columns if public.app_releases pre-existed
+-- Safely add any missing columns & align package_name if public.app_releases pre-existed
 ${alterColumnStatements}
+
+DO $$
+DECLARE
+  v_con record;
+BEGIN
+  FOR v_con IN
+    SELECT conname
+    FROM pg_catalog.pg_constraint
+    WHERE conrelid = 'public.app_releases'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%package_name%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.app_releases DROP CONSTRAINT IF EXISTS %I;', v_con.conname);
+  END LOOP;
+
+  UPDATE public.app_releases
+  SET package_name = 'com.aistudio.finvoyage.bktix',
+      updated_at = now()
+  WHERE package_name = 'in.finvoyage.app';
+
+  ALTER TABLE public.app_releases
+    ALTER COLUMN package_name SET DEFAULT 'com.aistudio.finvoyage.bktix';
+
+  ALTER TABLE public.app_releases
+    ADD CONSTRAINT app_releases_package_name_check
+    CHECK (package_name = 'com.aistudio.finvoyage.bktix');
+END
+$$;
 
 -- Enforce at most ONE active release marked is_latest = true
 CREATE UNIQUE INDEX IF NOT EXISTS uq_app_releases_single_latest
@@ -525,12 +553,14 @@ SELECT
   release_notes,
   apk_download_url,
   file_size_bytes,
+  min_android_version,
   is_mandatory AS force_update,
   created_at AS release_date,
   sha256_checksum,
   package_name
 FROM public.app_releases
 WHERE is_published = true
+  AND package_name = 'com.aistudio.finvoyage.bktix'
 ORDER BY is_latest DESC, version_code DESC
 LIMIT 1;
 
@@ -553,6 +583,7 @@ AS $$
         'release_notes', release_notes,
         'apk_download_url', apk_download_url,
         'file_size_bytes', file_size_bytes,
+        'min_android_version', min_android_version,
         'force_update', is_mandatory,
         'release_date', created_at,
         'sha256_checksum', sha256_checksum,
@@ -560,6 +591,7 @@ AS $$
       )
       FROM public.app_releases
       WHERE is_published = true
+        AND package_name = 'com.aistudio.finvoyage.bktix'
       ORDER BY is_latest DESC, version_code DESC
       LIMIT 1
     ),
@@ -745,7 +777,7 @@ export function buildApkMigrationProposalSql(
 -- FINVOYAGE APK RELEASE SYSTEM — NON-DESTRUCTIVE SQL MIGRATION PROPOSAL
 -- ====================================================================
 -- Target Website : update.finvoyage.in (Central Admin Panel)
--- Android App    : in.finvoyage.app
+-- Android App    : com.aistudio.finvoyage.bktix
 -- Review Status  : MANUAL EXECUTION ONLY (Never auto-executed by website)
 -- Safety Rule    : ZERO DROPS / ZERO RESETS on existing tables, users,
 --                  wallets, deposits, withdrawals, bookings, or winners.
@@ -803,7 +835,7 @@ CREATE POLICY "Users read notifications"
 `;
 
 export const ANDROID_PRESENCE_KOTLIN_SNIPPET = `// ====================================================================
-// ANDROID KOTLIN LOGIN, HEARTBEAT & FCM TOKEN SYNC (in.finvoyage.app)
+// ANDROID KOTLIN LOGIN, HEARTBEAT & FCM TOKEN SYNC (com.aistudio.finvoyage.bktix)
 // 1. Call record_user_heartbeat(isLogin = true) on login + every 60s foreground
 // 2. Call upsert_user_fcm_token(token) on FirebaseMessagingService.onNewToken
 // ====================================================================
@@ -950,11 +982,73 @@ BEGIN
       BEFORE UPDATE ON public.fundora_users
       FOR EACH ROW
       EXECUTE FUNCTION public.guard_user_sensitive_columns();
+
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'password_hash'
+    ) THEN
+      REVOKE SELECT (password_hash) ON public.fundora_users FROM anon, authenticated;
+      REVOKE UPDATE (password_hash) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'wallet_balance'
+    ) THEN
+      REVOKE UPDATE (wallet_balance) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'total_earning'
+    ) THEN
+      REVOKE UPDATE (total_earning) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'role'
+    ) THEN
+      REVOKE UPDATE (role) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'referred_by'
+    ) THEN
+      REVOKE UPDATE (referred_by) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'is_active'
+    ) THEN
+      REVOKE UPDATE (is_active) ON public.fundora_users FROM anon;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'is_blocked'
+    ) THEN
+      REVOKE UPDATE (is_blocked) ON public.fundora_users FROM anon;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'is_deactivated'
+    ) THEN
+      REVOKE UPDATE (is_deactivated) ON public.fundora_users FROM anon;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'account_status'
+    ) THEN
+      REVOKE UPDATE (account_status) ON public.fundora_users FROM anon;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'admin_notes'
+    ) THEN
+      REVOKE UPDATE (admin_notes) ON public.fundora_users FROM anon;
+    END IF;
   END IF;
 END
 $$;
 
--- Secure Live Heartbeat RPC for Android APK (in.finvoyage.app; uses mobile column)
+-- Secure Live Heartbeat RPC for Android APK (com.aistudio.finvoyage.bktix; uses mobile column)
 CREATE OR REPLACE FUNCTION public.record_user_heartbeat(
   p_is_login boolean DEFAULT false,
   p_app_version text DEFAULT NULL
@@ -966,7 +1060,7 @@ SET search_path = public
 AS $$
 DECLARE
   v_uid uuid := auth.uid();
-  v_phone text := regexp_replace(trim(coalesce(auth.jwt() ->> 'phone', '')), '\D', '', 'g');
+  v_phone text := regexp_replace(trim(coalesce(auth.jwt() ->> 'phone', '')), '\\D', '', 'g');
   v_updated integer := 0;
 BEGIN
   IF v_uid IS NULL AND length(v_phone) < 10 THEN
@@ -981,8 +1075,8 @@ BEGIN
   WHERE (v_uid IS NOT NULL AND auth_user_id = v_uid)
      OR (
        length(v_phone) >= 10
-       AND regexp_replace(trim(coalesce(mobile, '')), '\D', '', 'g') <> ''
-       AND right(regexp_replace(trim(coalesce(mobile, '')), '\D', '', 'g'), 10) = right(v_phone, 10)
+       AND regexp_replace(trim(coalesce(mobile, '')), '\\D', '', 'g') <> ''
+       AND right(regexp_replace(trim(coalesce(mobile, '')), '\\D', '', 'g'), 10) = right(v_phone, 10)
      );
 
   GET DIAGNOSTICS v_updated = ROW_COUNT;
@@ -1036,7 +1130,7 @@ DECLARE
   v_needs_conflict_check boolean := false;
   v_conflict_id bigint;
 BEGIN
-  v_norm_utr := NULLIF(upper(regexp_replace(trim(coalesce(NEW.utr_number, '')), '\s+', '', 'g')), '');
+  v_norm_utr := NULLIF(upper(regexp_replace(trim(coalesce(NEW.utr_number, '')), '\\s+', '', 'g')), '');
   NEW.normalized_utr := v_norm_utr;
 
   IF TG_OP = 'INSERT' THEN
@@ -1071,7 +1165,7 @@ BEGIN
     IF v_new_status IN ('pending', 'confirmed') AND (
          v_new_status IS DISTINCT FROM v_old_status
          OR NEW.seat_number IS DISTINCT FROM OLD.seat_number
-         OR v_norm_utr IS DISTINCT FROM NULLIF(upper(regexp_replace(trim(coalesce(OLD.utr_number, '')), '\s+', '', 'g')), '')
+         OR v_norm_utr IS DISTINCT FROM NULLIF(upper(regexp_replace(trim(coalesce(OLD.utr_number, '')), '\\s+', '', 'g')), '')
          OR (
            v_new_status = 'pending'
            AND OLD.expires_at IS NOT NULL
@@ -1111,7 +1205,7 @@ BEGIN
       SELECT b.id INTO v_conflict_id
       FROM public.fundora_bookings b
       WHERE b.id IS DISTINCT FROM NEW.id
-        AND coalesce(b.normalized_utr, NULLIF(upper(regexp_replace(trim(coalesce(b.utr_number, '')), '\s+', '', 'g')), '')) = v_norm_utr
+        AND coalesce(b.normalized_utr, NULLIF(upper(regexp_replace(trim(coalesce(b.utr_number, '')), '\\s+', '', 'g')), '')) = v_norm_utr
         AND (
           lower(coalesce(b.status, '')) IN ('confirmed', 'approved')
           OR (lower(coalesce(b.status, '')) = 'pending' AND (b.expires_at IS NULL OR b.expires_at >= now()))
@@ -1239,7 +1333,7 @@ $$;
 
 -- Normalized UTR uniqueness on approved payment_requests deposits
 CREATE UNIQUE INDEX IF NOT EXISTS uq_approved_deposit_utr
-  ON public.payment_requests(upper(regexp_replace(trim(utr_number), '\s+', '', 'g')))
+  ON public.payment_requests(upper(regexp_replace(trim(utr_number), '\\s+', '', 'g')))
   WHERE (type = 'deposit' AND status = 'approved' AND utr_number IS NOT NULL AND length(trim(utr_number)) > 0);
 
 CREATE INDEX IF NOT EXISTS idx_payment_requests_type_status_created
@@ -1298,11 +1392,19 @@ CREATE POLICY "Users read own payment requests" ON public.payment_requests FOR S
   );
 CREATE POLICY "Users create own payment requests" ON public.payment_requests FOR INSERT TO authenticated
   WITH CHECK (
-    auth.uid()::text = user_id
-    OR EXISTS (
-      SELECT 1 FROM public.fundora_users fu
-      WHERE fu.auth_user_id = auth.uid()
-        AND payment_requests.user_id IN (fu.id::text, 'FV-' || fu.id::text)
+    status = 'pending'
+    AND type = 'deposit'
+    AND amount > 0
+    AND verified_by IS NULL
+    AND verified_at IS NULL
+    AND processed_at IS NULL
+    AND (
+      auth.uid()::text = user_id
+      OR EXISTS (
+        SELECT 1 FROM public.fundora_users fu
+        WHERE fu.auth_user_id = auth.uid()
+          AND payment_requests.user_id IN (fu.id::text, 'FV-' || fu.id::text)
+      )
     )
   );
 
@@ -1320,7 +1422,7 @@ CREATE POLICY "Users read own wallet transactions" ON public.wallet_transactions
         (fu.auth_user_id IS NOT NULL AND fu.auth_user_id = auth.uid())
         OR (
           nullif(trim(coalesce(auth.jwt() ->> 'phone', '')), '') IS NOT NULL
-          AND regexp_replace(coalesce(fu.mobile, ''), '\D', '', 'g') = regexp_replace(auth.jwt() ->> 'phone', '\D', '', 'g')
+          AND regexp_replace(coalesce(fu.mobile, ''), '\\D', '', 'g') = regexp_replace(auth.jwt() ->> 'phone', '\\D', '', 'g')
         )
       )
       AND (wallet_transactions.user_id = fu.id::text OR wallet_transactions.user_id = ('FV-' || fu.id::text))
@@ -1594,7 +1696,7 @@ AS $$
 DECLARE
   v_raw_ident text := trim(coalesce(p_user_identifier, ''));
   v_clean_id text := regexp_replace(v_raw_ident, '^FV-', '', 'i');
-  v_norm_digits text := regexp_replace(v_raw_ident, '\D', '', 'g');
+  v_norm_digits text := regexp_replace(v_raw_ident, '\\D', '', 'g');
   v_row record;
   v_cur_bal numeric;
   v_new_bal numeric;
@@ -1639,7 +1741,7 @@ BEGIN
     INTO v_row
     FROM public.fundora_users
     WHERE trim(coalesce(mobile, '')) = v_raw_ident
-       OR right(regexp_replace(trim(coalesce(mobile, '')), '\D', '', 'g'), 10) = right(v_norm_digits, 10)
+       OR right(regexp_replace(trim(coalesce(mobile, '')), '\\D', '', 'g'), 10) = right(v_norm_digits, 10)
     FOR UPDATE;
   END IF;
 
@@ -1727,7 +1829,7 @@ BEGIN
 
   IF p_next_status = 'rejected' AND v_amount > 0 THEN
     v_raw_mobile := trim(coalesce(v_tx.user_mobile, ''));
-    v_norm_mobile := regexp_replace(v_raw_mobile, '\D', '', 'g');
+    v_norm_mobile := regexp_replace(v_raw_mobile, '\\D', '', 'g');
     IF v_raw_mobile = '' THEN
       RAISE EXCEPTION 'Withdrawal % missing user_mobile for refund lookup.', p_withdrawal_id;
     END IF;
@@ -1735,7 +1837,7 @@ BEGIN
     INTO STRICT v_user_row
     FROM public.fundora_users
     WHERE trim(coalesce(mobile, '')) = v_raw_mobile
-       OR (length(v_norm_mobile) >= 10 AND right(regexp_replace(trim(coalesce(mobile, '')), '\D', '', 'g'), 10) = right(v_norm_mobile, 10))
+       OR (length(v_norm_mobile) >= 10 AND right(regexp_replace(trim(coalesce(mobile, '')), '\\D', '', 'g'), 10) = right(v_norm_mobile, 10))
     FOR UPDATE;
 
     IF EXISTS (
@@ -1862,8 +1964,8 @@ AS $$
 DECLARE
   v_norm_utr text;
   v_new_id bigint;
-  v_jwt_phone text := regexp_replace(trim(coalesce(auth.jwt() ->> 'phone', '')), '\D', '', 'g');
-  v_arg_phone text := regexp_replace(trim(coalesce(p_user_mobile, '')), '\D', '', 'g');
+  v_jwt_phone text := regexp_replace(trim(coalesce(auth.jwt() ->> 'phone', '')), '\\D', '', 'g');
+  v_arg_phone text := regexp_replace(trim(coalesce(p_user_mobile, '')), '\\D', '', 'g');
   v_is_trusted_caller boolean := (auth.role() = 'service_role' OR public.is_admin());
   v_user record;
   v_bound_mobile text;
@@ -1878,7 +1980,7 @@ BEGIN
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Payment amount must be greater than zero.';
   END IF;
-  v_norm_utr := NULLIF(upper(regexp_replace(trim(coalesce(p_utr_number, '')), '\s+', '', 'g')), '');
+  v_norm_utr := NULLIF(upper(regexp_replace(trim(coalesce(p_utr_number, '')), '\\s+', '', 'g')), '');
   IF v_norm_utr IS NULL OR length(v_norm_utr) < 6 OR length(v_norm_utr) > 36 THEN
     RAISE EXCEPTION 'A valid UTR / transaction reference (6-36 characters) is required.';
   END IF;
@@ -1891,8 +1993,8 @@ BEGIN
     INTO v_user
     FROM public.fundora_users fu
     WHERE (fu.auth_user_id IS NOT NULL AND fu.auth_user_id = auth.uid())
-       OR (length(v_jwt_phone) >= 10 AND regexp_replace(trim(coalesce(fu.mobile, '')), '\D', '', 'g') <> ''
-           AND right(regexp_replace(trim(coalesce(fu.mobile, '')), '\D', '', 'g'), 10) = right(v_jwt_phone, 10))
+       OR (length(v_jwt_phone) >= 10 AND regexp_replace(trim(coalesce(fu.mobile, '')), '\\D', '', 'g') <> ''
+           AND right(regexp_replace(trim(coalesce(fu.mobile, '')), '\\D', '', 'g'), 10) = right(v_jwt_phone, 10))
     ORDER BY (fu.auth_user_id = auth.uid()) DESC NULLS LAST, fu.id ASC
     LIMIT 1;
     IF NOT FOUND THEN
@@ -1906,7 +2008,7 @@ BEGIN
     IF v_clean_arg_cid IS NOT NULL AND v_clean_arg_cid <> v_expected_fv AND v_clean_arg_cid <> v_user.id::text THEN
       RAISE EXCEPTION 'Identity mismatch: customer_id (%) does not match authenticated account.', v_clean_arg_cid;
     END IF;
-    IF length(v_arg_phone) >= 6 AND right(regexp_replace(trim(coalesce(v_user.mobile, '')), '\D', '', 'g'), 10) <> right(v_arg_phone, 10) THEN
+    IF length(v_arg_phone) >= 6 AND right(regexp_replace(trim(coalesce(v_user.mobile, '')), '\\D', '', 'g'), 10) <> right(v_arg_phone, 10) THEN
       RAISE EXCEPTION 'Identity mismatch: user_mobile does not match authenticated account.';
     END IF;
     v_bound_mobile := nullif(trim(coalesce(v_user.mobile, '')), '');
@@ -1925,7 +2027,7 @@ BEGIN
     IF v_bound_customer_id IS NULL AND length(v_arg_phone) >= 10 THEN
       SELECT 'FV-' || fu.id::text INTO v_bound_customer_id
       FROM public.fundora_users fu
-      WHERE right(regexp_replace(trim(coalesce(fu.mobile, '')), '\D', '', 'g'), 10) = right(v_arg_phone, 10)
+      WHERE right(regexp_replace(trim(coalesce(fu.mobile, '')), '\\D', '', 'g'), 10) = right(v_arg_phone, 10)
       LIMIT 1;
     END IF;
   END IF;
@@ -1944,7 +2046,7 @@ BEGIN
 
   IF EXISTS (
     SELECT 1 FROM public.fundora_bookings b
-    WHERE coalesce(b.normalized_utr, NULLIF(upper(regexp_replace(trim(coalesce(b.utr_number, '')), '\s+', '', 'g')), '')) = v_norm_utr
+    WHERE coalesce(b.normalized_utr, NULLIF(upper(regexp_replace(trim(coalesce(b.utr_number, '')), '\\s+', '', 'g')), '')) = v_norm_utr
       AND (lower(b.status) IN ('confirmed', 'approved') OR (lower(b.status) = 'pending' AND (b.expires_at IS NULL OR b.expires_at >= now())))
   ) THEN
     RAISE EXCEPTION 'UTR % has already been submitted for an active or confirmed booking.', v_norm_utr;
@@ -2006,7 +2108,7 @@ BEGIN
     RAISE EXCEPTION 'Booking #% not found.', p_booking_id;
   END IF;
 
-  v_norm_utr := NULLIF(upper(regexp_replace(trim(coalesce(v_row.utr_number, '')), '\s+', '', 'g')), '');
+  v_norm_utr := NULLIF(upper(regexp_replace(trim(coalesce(v_row.utr_number, '')), '\\s+', '', 'g')), '');
 
   IF v_action = 'release' THEN
     IF lower(coalesce(v_row.status, '')) NOT IN ('confirmed', 'approved', 'pending') THEN
@@ -2047,7 +2149,7 @@ BEGIN
     IF v_norm_utr IS NOT NULL AND EXISTS (
       SELECT 1 FROM public.fundora_bookings b
       WHERE b.id <> v_row.id AND lower(b.status) IN ('confirmed', 'approved')
-        AND upper(regexp_replace(trim(coalesce(b.utr_number, '')), '\s+', '', 'g')) = v_norm_utr
+        AND upper(regexp_replace(trim(coalesce(b.utr_number, '')), '\\s+', '', 'g')) = v_norm_utr
     ) THEN
       RAISE EXCEPTION 'Duplicate UTR Blocked (%).', v_norm_utr;
     END IF;
@@ -2153,6 +2255,187 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.cancel_own_pending_booking_atomic(
+  p_booking_id text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_jwt_phone text := regexp_replace(trim(coalesce(auth.jwt() ->> 'phone', '')), '\\D', '', 'g');
+  v_user record;
+  v_row public.fundora_bookings%ROWTYPE;
+  v_user_digits text;
+  v_booking_digits text;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required to cancel booking.';
+  END IF;
+
+  SELECT id, mobile, is_active, coalesce(is_blocked, false) AS is_blocked, coalesce(is_deactivated, false) AS is_deactivated
+  INTO v_user
+  FROM public.fundora_users fu
+  WHERE (fu.auth_user_id IS NOT NULL AND fu.auth_user_id = v_uid)
+     OR (length(v_jwt_phone) >= 10 AND regexp_replace(trim(coalesce(fu.mobile, '')), '\\D', '', 'g') <> ''
+         AND right(regexp_replace(trim(coalesce(fu.mobile, '')), '\\D', '', 'g'), 10) = right(v_jwt_phone, 10))
+  ORDER BY (fu.auth_user_id = v_uid) DESC NULLS LAST, fu.id ASC
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Authenticated user is not linked to public.fundora_users.';
+  END IF;
+  IF coalesce(v_user.is_active, true) = false OR v_user.is_blocked OR v_user.is_deactivated THEN
+    RAISE EXCEPTION 'Account suspended or deactivated.';
+  END IF;
+
+  SELECT * INTO v_row FROM public.fundora_bookings WHERE id::text = trim(coalesce(p_booking_id, '')) FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Booking #% not found.', p_booking_id;
+  END IF;
+
+  v_user_digits := right(regexp_replace(trim(coalesce(v_user.mobile, '')), '\\D', '', 'g'), 10);
+  v_booking_digits := right(regexp_replace(trim(coalesce(v_row.user_mobile, '')), '\\D', '', 'g'), 10);
+
+  IF NOT (
+    coalesce(v_row.customer_id, '') IN (v_user.id::text, 'FV-' || v_user.id::text)
+    OR (length(v_user_digits) = 10 AND v_booking_digits = v_user_digits)
+  ) THEN
+    RAISE EXCEPTION 'Forbidden: booking #% belongs to another user.', p_booking_id;
+  END IF;
+
+  IF lower(coalesce(v_row.status, '')) <> 'pending' THEN
+    RAISE EXCEPTION 'Only pending bookings can be cancelled by user (current status: %).', v_row.status;
+  END IF;
+
+  UPDATE public.fundora_bookings
+  SET status = 'cancelled',
+      post_repair_enforced = false,
+      expires_at = NULL,
+      admin_notes = coalesce(nullif(trim(admin_notes), ''), 'Cancelled by user'),
+      updated_at = now()
+  WHERE id = v_row.id;
+
+  RETURN true;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.submit_withdrawal_request_atomic(
+  p_amount numeric,
+  p_payment_method text DEFAULT 'UPI',
+  p_upi_id text DEFAULT NULL,
+  p_bank_account text DEFAULT NULL,
+  p_ifsc_code text DEFAULT NULL,
+  p_account_holder text DEFAULT NULL
+)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_jwt_phone text := regexp_replace(trim(coalesce(auth.jwt() ->> 'phone', '')), '\\D', '', 'g');
+  v_user record;
+  v_min_wd numeric := 500;
+  v_cur_bal numeric;
+  v_new_bal numeric;
+  v_clean_upi text := nullif(trim(coalesce(p_upi_id, '')), '');
+  v_clean_acct text := nullif(trim(coalesce(p_bank_account, '')), '');
+  v_clean_ifsc text := nullif(upper(trim(coalesce(p_ifsc_code, ''))), '');
+  v_clean_holder text := nullif(trim(coalesce(p_account_holder, '')), '');
+  v_tx_id uuid;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required to submit withdrawal.';
+  END IF;
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Withdrawal amount must be greater than zero.';
+  END IF;
+
+  IF to_regclass('public.app_settings') IS NOT NULL THEN
+    SELECT coalesce(min_withdrawal, 500) INTO v_min_wd FROM public.app_settings LIMIT 1;
+  END IF;
+  IF p_amount < v_min_wd THEN
+    RAISE EXCEPTION 'Minimum withdrawal amount is ₹%.', v_min_wd;
+  END IF;
+
+  IF v_clean_upi IS NULL AND (v_clean_acct IS NULL OR v_clean_ifsc IS NULL) THEN
+    RAISE EXCEPTION 'Provide either a valid UPI ID or bank account number with IFSC code.';
+  END IF;
+
+  SELECT id, mobile, full_name, coalesce(wallet_balance, 0) AS wallet_balance,
+         is_active, coalesce(is_blocked, false) AS is_blocked, coalesce(is_deactivated, false) AS is_deactivated
+  INTO v_user
+  FROM public.fundora_users fu
+  WHERE (fu.auth_user_id IS NOT NULL AND fu.auth_user_id = v_uid)
+     OR (length(v_jwt_phone) >= 10 AND regexp_replace(trim(coalesce(fu.mobile, '')), '\\D', '', 'g') <> ''
+         AND right(regexp_replace(trim(coalesce(fu.mobile, '')), '\\D', '', 'g'), 10) = right(v_jwt_phone, 10))
+  ORDER BY (fu.auth_user_id = v_uid) DESC NULLS LAST, fu.id ASC
+  LIMIT 1
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Authenticated user is not linked to public.fundora_users.';
+  END IF;
+  IF coalesce(v_user.is_active, true) = false OR v_user.is_blocked OR v_user.is_deactivated THEN
+    RAISE EXCEPTION 'Account is disabled or suspended: withdrawals blocked.';
+  END IF;
+
+  v_cur_bal := coalesce(v_user.wallet_balance, 0);
+  IF v_cur_bal < p_amount THEN
+    RAISE EXCEPTION 'Insufficient wallet balance (available: ₹%, requested: ₹%).', v_cur_bal, p_amount;
+  END IF;
+
+  v_new_bal := v_cur_bal - p_amount;
+  PERFORM set_config('finvoyage.trusted_rpc', '1', true);
+
+  UPDATE public.fundora_users
+  SET wallet_balance = v_new_bal,
+      updated_at = now()
+  WHERE id = v_user.id;
+
+  INSERT INTO public.payment_requests (
+    user_id, user_name, user_phone, type, amount,
+    upi_id, bank_account, ifsc_code, account_holder, payment_method, status
+  )
+  VALUES (
+    'FV-' || v_user.id::text,
+    v_user.full_name,
+    v_user.mobile,
+    'withdrawal',
+    p_amount,
+    v_clean_upi,
+    v_clean_acct,
+    v_clean_ifsc,
+    coalesce(v_clean_holder, v_user.full_name),
+    coalesce(nullif(trim(p_payment_method), ''), CASE WHEN v_clean_acct IS NOT NULL THEN 'Bank Transfer' ELSE 'UPI' END),
+    'pending'
+  )
+  RETURNING id INTO v_tx_id;
+
+  INSERT INTO public.wallet_transactions (
+    user_id, user_name, user_phone, type, amount,
+    balance_before, balance_after, description, reference_id
+  )
+  VALUES (
+    'FV-' || v_user.id::text,
+    v_user.full_name,
+    v_user.mobile,
+    'withdrawal',
+    -p_amount,
+    v_cur_bal,
+    v_new_bal,
+    'Withdrawal Request Submitted',
+    'withdrawal_req:' || v_tx_id::text
+  );
+
+  RETURN v_tx_id;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.approve_deposit_atomic(uuid, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.reject_deposit_atomic(uuid, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.process_withdrawal_atomic(uuid, text, text, text, text) FROM PUBLIC;
@@ -2162,6 +2445,8 @@ REVOKE ALL ON FUNCTION public.expire_stale_pending_bookings() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.get_seat_availability() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.submit_booking_payment_atomic(integer, text, text, numeric, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.verify_booking_payment_atomic(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.cancel_own_pending_booking_atomic(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.submit_withdrawal_request_atomic(numeric, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.publish_monthly_winner(text, text, numeric, text, text, integer, text, text, boolean) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.approve_deposit_atomic(uuid, text, text) TO authenticated;
@@ -2173,6 +2458,8 @@ GRANT EXECUTE ON FUNCTION public.expire_stale_pending_bookings() TO authenticate
 GRANT EXECUTE ON FUNCTION public.get_seat_availability() TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.submit_booking_payment_atomic(integer, text, text, numeric, text, text, text, text, text) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.verify_booking_payment_atomic(text, text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.cancel_own_pending_booking_atomic(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_withdrawal_request_atomic(numeric, text, text, text, text, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.publish_monthly_winner(text, text, numeric, text, text, integer, text, text, boolean) TO authenticated;
 
 

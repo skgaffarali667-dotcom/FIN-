@@ -205,7 +205,7 @@ export async function validateApkFile(file: File): Promise<{
       entryCount,
     },
     binaryInspectionNote:
-      'Verified ZIP Central Directory, AndroidManifest.xml, bytecode/resources, and signing block in-browser. Signing certificate fingerprint and binary AXML package="in.finvoyage.app" require Android build/apksigner verification.',
+      'Verified ZIP Central Directory, AndroidManifest.xml, bytecode/resources, and signing block in-browser. Signing certificate fingerprint and binary AXML package="com.aistudio.finvoyage.bktix" require Android build/apksigner verification.',
   };
 }
 
@@ -217,6 +217,9 @@ export function getAndroidDownloadUrl(rawUrl: string, fileName?: string): string
   if (!rawUrl) return '';
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
     if (parsed.pathname.includes('/storage/v1/object/public/')) {
       const safeName = (fileName || 'finvoyage-update.apk').replace(/[^a-zA-Z0-9._-]/g, '_');
       if (!parsed.searchParams.has('download')) {
@@ -224,9 +227,9 @@ export function getAndroidDownloadUrl(rawUrl: string, fileName?: string): string
       }
       return parsed.toString();
     }
-    return rawUrl;
+    return parsed.toString();
   } catch {
-    return rawUrl;
+    return '';
   }
 }
 

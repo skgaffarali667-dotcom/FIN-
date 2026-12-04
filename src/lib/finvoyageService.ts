@@ -1726,7 +1726,7 @@ export async function fetchSeatsWithDiagnostics(): Promise<FeatureQueryResult<Se
   // Prioritize active bookings: confirmed > active pending > expired > cancelled/rejected
   const normalizeBookingStatus = (row: any): SeatBooking['status'] => {
     const rawStatus = String(row.status || row.booking_status || 'confirmed').toLowerCase();
-    if (rawStatus === 'confirmed') return 'confirmed';
+    if (rawStatus === 'confirmed' || rawStatus === 'approved') return 'confirmed';
     if (rawStatus === 'pending') {
       const expMs = parsePostgresTimestampMs(row.expires_at);
       if (expMs !== null && expMs < Date.now()) return 'expired';
@@ -3836,6 +3836,26 @@ export async function sendAppNotification(
     );
   }
 
+  const persistNotificationDeliveryState = async (patch: {
+    delivery_status: 'sent' | 'partial' | 'queued' | 'failed';
+    delivery_count: number;
+    failed_count: number;
+    failed_reason: string | null;
+  }) => {
+    try {
+      const { filtered: updFiltered } = await filterPayloadToExistingColumns('notifications', patch);
+      if (Object.keys(updFiltered).length > 0) {
+        await supabase.from('notifications').update(updFiltered).eq('id', data.id);
+      }
+    } catch {
+      // Non-fatal if column schema lacks optional tracking fields
+    }
+    data.delivery_status = patch.delivery_status;
+    data.delivery_count = patch.delivery_count;
+    data.failed_count = patch.failed_count;
+    data.failed_reason = patch.failed_reason;
+  };
+
   // Attempt Edge Function FCM dispatch; reflect exact server-confirmed status without faking 'sent'
   try {
     const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-fcm-broadcast', {
@@ -3846,20 +3866,19 @@ export async function sendAppNotification(
     const serverFailedCount = Number(fnData?.failed_count ?? 0);
 
     if (!fnErr && fnData?.ok === true && fnData?.delivery_status === 'sent' && serverSentCount > 0) {
-      const upd: Record<string, any> = { delivery_status: 'sent', delivery_count: serverSentCount };
-      const { filtered: updFiltered } = await filterPayloadToExistingColumns('notifications', upd);
-      if (Object.keys(updFiltered).length > 0) {
-        await supabase.from('notifications').update(updFiltered).eq('id', data.id);
-      }
-      data.delivery_status = 'sent';
-      data.delivery_count = serverSentCount;
-      data.failed_count = 0;
-      data.failed_reason = null;
+      await persistNotificationDeliveryState({
+        delivery_status: 'sent',
+        delivery_count: serverSentCount,
+        failed_count: 0,
+        failed_reason: null,
+      });
     } else if (!fnErr && fnData?.delivery_status === 'partial' && serverSentCount > 0) {
-      data.delivery_status = 'partial';
-      data.delivery_count = serverSentCount;
-      data.failed_count = serverFailedCount;
-      data.failed_reason = fnData?.error || `${serverFailedCount} device(s) failed delivery.`;
+      await persistNotificationDeliveryState({
+        delivery_status: 'partial',
+        delivery_count: serverSentCount,
+        failed_count: serverFailedCount,
+        failed_reason: fnData?.error || `${serverFailedCount} device(s) failed delivery.`,
+      });
     } else {
       let fnErrMsg = '';
       try {
@@ -3879,16 +3898,22 @@ export async function sendAppNotification(
         'FCM Edge Function unavailable or no registered device tokens.';
       const resolvedStatus =
         fnData?.delivery_status === 'failed' ? 'failed' : 'queued';
-      data.delivery_status = resolvedStatus;
-      data.delivery_count = 0;
-      data.failed_count = serverFailedCount;
-      data.failed_reason = reason;
+      await persistNotificationDeliveryState({
+        delivery_status: resolvedStatus,
+        delivery_count: 0,
+        failed_count: serverFailedCount,
+        failed_reason: reason,
+      });
     }
   } catch (invokeErr: any) {
-    data.delivery_status = 'queued';
-    data.delivery_count = 0;
-    data.failed_reason =
+    const reason =
       invokeErr?.message || 'FCM Edge Function unreachable; kept queued in in-app feed.';
+    await persistNotificationDeliveryState({
+      delivery_status: 'queued',
+      delivery_count: 0,
+      failed_count: 0,
+      failed_reason: reason,
+    });
   }
 
   await logAdminActivity({
@@ -4310,6 +4335,8 @@ export async function inspectFullSystemSchema(): Promise<FullSchemaInspectionRep
     'get_seat_availability',
     'submit_booking_payment_atomic',
     'verify_booking_payment_atomic',
+    'cancel_own_pending_booking_atomic',
+    'submit_withdrawal_request_atomic',
     'adjust_fundora_wallet_atomic',
     'process_fundora_withdrawal_atomic',
     'approve_deposit_atomic',

@@ -455,10 +455,10 @@ export const SupabaseSetupTab: React.FC = () => {
             <Smartphone className="w-5 h-5 text-blue-600" />
             <div>
               <h4 className="text-sm font-bold text-slate-900">
-                Android APK Presence Sync Reference (<code className="font-mono">in.finvoyage.app</code>)
+                Android APK Presence Sync Reference (<code className="font-mono">com.aistudio.finvoyage.bktix</code>)
               </h4>
               <p className="text-xs text-slate-500">
-                Optional Kotlin snippet for your separate Android repository to update <code className="font-mono">users.last_active_at</code> &amp; <code className="font-mono">last_login_at</code>.
+                Optional Kotlin snippet for your separate Android repository to update <code className="font-mono">fundora_users.last_active_at</code> &amp; <code className="font-mono">last_login_at</code>.
               </p>
             </div>
           </div>

@@ -53,6 +53,14 @@ export const CampaignsSection: React.FC = () => {
 
   useEffect(() => {
     loadData();
+    const handleRealtime = (event: Event) => {
+      const table = (event as CustomEvent<{ table?: string }>).detail?.table;
+      if (table === 'campaigns') {
+        loadData();
+      }
+    };
+    window.addEventListener('finvoyage:realtime', handleRealtime);
+    return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, []);
 
   const loadData = async () => {

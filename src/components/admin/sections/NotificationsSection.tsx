@@ -88,6 +88,15 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
       setTargetedPushSupported(hasTargetRpcAndAuthCol);
       setSelectedAudienceSupported(hasTargetRpcAndAuthCol && hasTargetUserIdsCol);
     });
+
+    const handleRealtime = (event: Event) => {
+      const table = (event as CustomEvent<{ table?: string }>).detail?.table;
+      if (table === 'notifications' || table === 'notification_deliveries') {
+        loadData();
+      }
+    };
+    window.addEventListener('finvoyage:realtime', handleRealtime);
+    return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, []);
 
   const loadData = async () => {
