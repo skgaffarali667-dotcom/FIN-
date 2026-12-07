@@ -11,8 +11,14 @@ import {
   RefreshCw,
   X,
   AlertTriangle,
+  MessageCircle,
+  ExternalLink,
 } from 'lucide-react';
 import { SupportTicket } from '../../../types/finvoyage';
+import {
+  WHATSAPP_SUPPORT_NUMBER,
+  WHATSAPP_SUPPORT_URL,
+} from '../../../lib/finvoyageDomainHelpers';
 import {
   fetchTicketsWithDiagnostics,
   replyToSupportTicket,
@@ -194,13 +200,26 @@ export const HelpDeskSection: React.FC<HelpDeskSectionProps> = ({ currentAdminEm
           </p>
         </div>
 
-        <button
-          onClick={loadTickets}
-          className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer self-start sm:self-auto"
-        >
-          <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
-          <span>Refresh Tickets</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <a
+            href={WHATSAPP_SUPPORT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold"
+          >
+            <MessageCircle className="w-4 h-4 text-emerald-600" />
+            <span>Help &amp; Support ({WHATSAPP_SUPPORT_NUMBER})</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+
+          <button
+            onClick={loadTickets}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer"
+          >
+            <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh Tickets</span>
+          </button>
+        </div>
       </div>
 
       {/* Filters */}
@@ -326,7 +345,7 @@ export const HelpDeskSection: React.FC<HelpDeskSectionProps> = ({ currentAdminEm
                   type="text"
                   value={assigneeInput}
                   onChange={e => setAssigneeInput(e.target.value)}
-                  placeholder="admin@finvoyage.in"
+                  placeholder="assigned-admin@domain.com"
                   className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono text-slate-900"
                 />
                 <button

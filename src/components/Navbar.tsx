@@ -1,6 +1,7 @@
 import React from 'react';
-import { Download, ShieldCheck, ArrowUpRight } from 'lucide-react';
+import { Download, ShieldCheck, ArrowUpRight, MessageCircle } from 'lucide-react';
 import { AppRelease } from '../types/release';
+import { OFFICIAL_WEBSITE_HOST, WHATSAPP_SUPPORT_URL } from '../lib/finvoyageDomainHelpers';
 import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
 
 interface NavbarProps {
@@ -42,7 +43,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 FINVOYAGE
               </span>
               <span className="text-xs font-mono text-blue-600 font-medium tracking-wide">
-                update.finvoyage.in
+                {OFFICIAL_WEBSITE_HOST}
               </span>
             </div>
           </a>
@@ -50,7 +51,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         {/* Zone 2: Navigation Links */}
         {!isAdminView ? (
-          <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-slate-600">
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
             <a href="#overview" className="hover:text-blue-600 transition-colors whitespace-nowrap shrink-0">
               Overview
             </a>
@@ -66,6 +67,15 @@ export const Navbar: React.FC<NavbarProps> = ({
             <a href="#verify" className="hover:text-blue-600 transition-colors whitespace-nowrap shrink-0">
               Verify Checksum
             </a>
+            <a
+              href={WHATSAPP_SUPPORT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-800 font-semibold transition-colors whitespace-nowrap shrink-0"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>Help &amp; Support</span>
+            </a>
           </nav>
         ) : (
           <div className="hidden md:flex items-center gap-2 text-sm text-slate-500">
@@ -78,6 +88,16 @@ export const Navbar: React.FC<NavbarProps> = ({
         <div className="flex items-center gap-3 shrink-0">
           {!isAdminView ? (
             <>
+              <a
+                href={WHATSAPP_SUPPORT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="md:hidden inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                title="Help & Support via WhatsApp"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Support</span>
+              </a>
               <button
                 type="button"
                 onClick={onToggleAdmin}

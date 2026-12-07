@@ -208,7 +208,7 @@ export const ApkVersionManagementSection: React.FC<ApkVersionManagementSectionPr
               APK Release Management
             </h2>
             <p className="text-xs text-slate-500 mt-1 max-w-2xl leading-relaxed">
-              Upload verified Android APK binaries to Supabase Storage (<code className="font-mono text-slate-700 font-bold">finvoyage-apk-releases</code>), publish active releases to <code className="font-mono text-blue-700">update.finvoyage.in</code>, and serve live update checks to your Android app.
+              Upload verified Android APK binaries to Supabase Storage (<code className="font-mono text-slate-700 font-bold">finvoyage-apk-releases</code>), publish active releases to <code className="font-mono text-blue-700">fin-two-lac.vercel.app</code>, and serve live update checks to your Android app.
             </p>
           </div>
 
@@ -437,7 +437,7 @@ export const ApkVersionManagementSection: React.FC<ApkVersionManagementSectionPr
                 Android Update API &amp; Live Endpoint Tester
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Live production Supabase endpoints connecting your Android app (<code className="font-mono font-bold text-blue-700">com.aistudio.finvoyage.bktix</code>) to <code className="font-mono">update.finvoyage.in</code>.
+                Live production Supabase endpoints connecting your Android app (<code className="font-mono font-bold text-blue-700">com.aistudio.finvoyage.bktix</code>) to <code className="font-mono">fin-two-lac.vercel.app</code>.
               </p>
             </div>
             <button

@@ -56,13 +56,6 @@ export async function hasSupabaseJwtSession(): Promise<boolean> {
   }
 }
 
-export const SUPER_ADMIN_EMAILS = [
-  'skimraiali786@gmail.com',
-  'finvoyage2026@gmail.com',
-  'skgaffarali667@gmail.com',
-  'admin@finvoyage.in',
-];
-
 const ADMIN_SESSION_STORAGE_KEY = 'finvoyage_admin_session';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours strict session window
 const RECENT_AUTH_WINDOW_MS = 1000 * 60 * 10; // 10 minutes for sensitive MFA security changes
@@ -123,10 +116,21 @@ function clearOtpFailures(userId?: string | null): void {
   otpAttemptMap.delete(key);
 }
 
+export type AdminAuthErrorCode =
+  | 'invalid_input'
+  | 'invalid_credentials'
+  | 'not_authorized'
+  | 'inactive'
+  | 'mfa_required'
+  | 'mfa_failed'
+  | 'network_or_config'
+  | 'session_expired';
+
 export interface AdminAuthResult {
   success: boolean;
   user?: User;
   error?: string;
+  errorCode?: AdminAuthErrorCode;
   isAdmin?: boolean;
   adminContext?: AuthenticatedAdminContext;
   mfaRequired?: boolean;
@@ -144,11 +148,6 @@ export interface TotpEnrollmentStartResult {
   uri?: string;
   friendlyName?: string;
   error?: string;
-}
-
-export function isDesignatedSuperAdminEmail(email?: string | null): boolean {
-  if (!email) return false;
-  return SUPER_ADMIN_EMAILS.includes(email.toLowerCase().trim());
 }
 
 export function normalizePermissions(
@@ -303,6 +302,7 @@ export async function verifyUserAdminRole(user: User): Promise<{
   isActive: boolean;
   fullName: string;
   roleSource?: string;
+  deniedCode?: 'not_authorized' | 'inactive' | 'network_or_config';
   deniedReason?: string;
 }> {
   const emailLower = (user.email || '').toLowerCase().trim();
@@ -311,8 +311,9 @@ export async function verifyUserAdminRole(user: User): Promise<{
 
   const supabase = getSupabase();
   const exposedSchema = await getExposedSchemaForAuth();
+  let adminLookupError: string | null = null;
 
-  // 1. Authoritative public.admin_users check FIRST (uses verified `identifier` column; enforces is_active & granular permissions)
+  // 1. Authoritative public.admin_users check FIRST (enforces is_active & granular permissions)
   if (supabase && (!exposedSchema || exposedSchema.has('admin_users'))) {
     try {
       const adminCols = exposedSchema?.get('admin_users') || [];
@@ -323,24 +324,56 @@ export async function verifyUserAdminRole(user: User): Promise<{
         c => (adminCols.length === 0 ? c !== 'email' : adminCols.includes(c))
       );
 
+      const sanitizedEmail = emailLower.replace(/[,()]/g, '');
       const filters: string[] = [];
-      if (emailLower) {
-        if (hasCol('identifier')) filters.push(`identifier.ilike.${emailLower}`);
-        if (adminCols.includes('email')) filters.push(`email.ilike.${emailLower}`);
+      if (sanitizedEmail) {
+        if (hasCol('identifier')) filters.push(`identifier.ilike.${sanitizedEmail}`);
+        if (adminCols.includes('email')) filters.push(`email.ilike.${sanitizedEmail}`);
       }
       if (user.id && adminCols.includes('user_id')) {
         filters.push(`user_id.eq.${user.id}`);
       }
 
       if (filters.length > 0 && selectCols.length > 0) {
-        const { data: adminRow, error: adminErr } = await supabase
+        const primaryRes = await supabase
           .from('admin_users')
           .select(selectCols.join(', '))
           .or(filters.join(','))
           .limit(1)
           .maybeSingle();
 
-        if (!adminErr && adminRow) {
+        let adminRow: Record<string, any> | null =
+          (primaryRes.data as Record<string, any> | null) || null;
+        let adminErr = primaryRes.error;
+
+        // Fallback when OpenAPI introspection wasn't exposed and optional columns differ
+        if (
+          adminErr &&
+          adminCols.length === 0 &&
+          /column .* does not exist/i.test(adminErr.message || '') &&
+          sanitizedEmail
+        ) {
+          const retry = await supabase
+            .from('admin_users')
+            .select('id, identifier, full_name, role, is_active, permissions')
+            .ilike('identifier', sanitizedEmail)
+            .limit(1)
+            .maybeSingle();
+          adminRow = (retry.data as Record<string, any> | null) || null;
+          adminErr = retry.error;
+        }
+
+        if (adminErr) {
+          const code = (adminErr as { code?: string }).code || '';
+          const msg = adminErr.message || 'Database error';
+          const isMissingTable =
+            code === '42P01' ||
+            code === 'PGRST205' ||
+            /does not exist|schema cache/i.test(msg);
+          if (!isMissingTable) {
+            adminLookupError = msg;
+          }
+        } else if (adminRow) {
           const rowAny = adminRow as Record<string, any>;
           if (rowAny.is_active === false) {
             return {
@@ -350,7 +383,8 @@ export async function verifyUserAdminRole(user: User): Promise<{
               isActive: false,
               fullName: String(rowAny.full_name || displayName),
               roleSource: 'public.admin_users',
-              deniedReason: 'This Admin account has been disabled by a Super Admin.',
+              deniedCode: 'inactive',
+              deniedReason: 'This Admin account is inactive or disabled. Contact a Super Admin.',
             };
           }
 
@@ -368,8 +402,8 @@ export async function verifyUserAdminRole(user: User): Promise<{
           };
         }
       }
-    } catch {
-      // Table might not exist yet; continue to server-signed claim fallback
+    } catch (err: unknown) {
+      adminLookupError = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -392,10 +426,12 @@ export async function verifyUserAdminRole(user: User): Promise<{
       permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
       isActive: false,
       fullName: displayName,
+      deniedCode: 'network_or_config',
+      deniedReason: 'Supabase client is not configured.',
     };
   }
 
-  // 4. Optional user_roles table check (never grants permissions if deactivated in admin_users)
+  // 3. Optional user_roles table check (never grants permissions if deactivated in admin_users)
   if (!exposedSchema || exposedSchema.has('user_roles')) {
     try {
       const { data: roleRow, error: roleErr } = await supabase
@@ -425,28 +461,39 @@ export async function verifyUserAdminRole(user: User): Promise<{
     }
   }
 
+  if (adminLookupError) {
+    return {
+      isAdmin: false,
+      role: 'admin',
+      permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+      isActive: false,
+      fullName: displayName,
+      deniedCode: 'network_or_config',
+      deniedReason: `Unable to verify admin authorization in Supabase: ${adminLookupError}`,
+    };
+  }
+
   return {
     isAdmin: false,
     role: 'admin',
     permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
     isActive: false,
     fullName: displayName,
+    deniedCode: 'not_authorized',
+    deniedReason:
+      'Access Denied: This account is not authorized for the FINVOYAGE Admin Panel. Regular FINVOYAGE user accounts cannot access Admin controls.',
   };
 }
 
 /**
- * Normalizes user ID or Email input
+ * Normalizes admin email input without injecting or assuming any hardcoded addresses.
  */
 export function normalizeAdminIdentifier(raw: string): string {
-  const clean = raw.trim().toLowerCase();
-  if (!clean) return '';
-  if (clean.includes('@')) {
-    return clean;
-  }
-  if (clean === 'finvoyage2026' || clean === 'admin' || clean === 'root') {
-    return 'finvoyage2026@gmail.com';
-  }
-  return `${clean}@gmail.com`;
+  return raw.trim().toLowerCase();
+}
+
+export function isValidAdminEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 function persistAdminSession(ctx: AuthenticatedAdminContext): void {
@@ -652,18 +699,27 @@ export async function signInAdmin(
 ): Promise<AdminAuthResult> {
   const supabase = getSupabase();
   const cleanEmail = normalizeAdminIdentifier(identifier);
-  const cleanPassword = password.trim();
 
-  if (!cleanEmail || !cleanPassword) {
+  if (!cleanEmail || !password || password.length === 0) {
     return {
       success: false,
-      error: 'Admin ID / Email এবং Password উভয়ই প্রদান করা আবশ্যক।',
+      errorCode: 'invalid_input',
+      error: 'Please enter both your authorized Admin email address and password.',
+    };
+  }
+
+  if (!isValidAdminEmail(cleanEmail)) {
+    return {
+      success: false,
+      errorCode: 'invalid_input',
+      error: 'Please enter a valid Admin email address (for example, name@domain.com).',
     };
   }
 
   if (!isNetworkOnline()) {
     return {
       success: false,
+      errorCode: 'network_or_config',
       error: 'No internet connection detected. Admin login requires an active online Supabase connection.',
     };
   }
@@ -671,41 +727,73 @@ export async function signInAdmin(
   if (!supabase) {
     return {
       success: false,
-      error: 'Supabase URL or Anon Key is not configured. Online Supabase credentials are required for admin sign-in.',
+      errorCode: 'network_or_config',
+      error: 'Supabase URL or Public Anon Key is not configured. Configure Supabase connection settings first.',
     };
   }
 
   try {
     const { data, error } = await supabase.auth.signInWithPassword({
       email: cleanEmail,
-      password: cleanPassword,
+      password,
     });
 
     if (error) {
+      const rawMsg = error.message || '';
+      const msgLower = rawMsg.toLowerCase();
       const isNetworkErr =
         !isNetworkOnline() ||
-        /failed to fetch|network|err_internet|load failed|fetcherror/i.test(error.message);
+        /failed to fetch|network|err_internet|err_name_not_resolved|load failed|fetcherror/i.test(rawMsg);
 
       if (isNetworkErr) {
         return {
           success: false,
-          error: 'Unable to reach Supabase Authentication server. Check your internet connection and Supabase URL.',
+          errorCode: 'network_or_config',
+          error: 'Unable to reach Supabase Authentication server. Check your internet connection and Supabase configuration.',
         };
       }
 
-      let displayError = error.message;
-      if (
-        error.message.toLowerCase().includes('invalid login credentials') ||
-        error.message.toLowerCase().includes('invalid grant') ||
-        error.message.toLowerCase().includes('user not found')
-      ) {
-        displayError = 'ভুল Admin ID অথবা Password প্রদান করা হয়েছে। অনুগ্রহ করে সঠিক Supabase Auth অ্যাকাউন্ট তথ্য দিয়ে চেষ্টা করুন। (Invalid login credentials)';
+      if (/email not confirmed|email_not_confirmed/i.test(msgLower)) {
+        return {
+          success: false,
+          errorCode: 'invalid_credentials',
+          error: 'Your email address is not confirmed in Supabase Authentication yet.',
+        };
       }
-      return { success: false, error: displayError };
+
+      if (/too many requests|rate limit|429/i.test(msgLower)) {
+        return {
+          success: false,
+          errorCode: 'invalid_credentials',
+          error: 'Too many sign-in attempts. Please wait a moment and try again.',
+        };
+      }
+
+      if (
+        msgLower.includes('invalid login credentials') ||
+        msgLower.includes('invalid grant') ||
+        msgLower.includes('user not found')
+      ) {
+        return {
+          success: false,
+          errorCode: 'invalid_credentials',
+          error: 'Invalid email or password. Verify your Supabase Auth admin credentials and try again.',
+        };
+      }
+
+      return {
+        success: false,
+        errorCode: 'invalid_credentials',
+        error: rawMsg || 'Authentication failed. Please check your credentials and try again.',
+      };
     }
 
     if (!data.user) {
-      return { success: false, error: 'Authentication failed. No user record returned.' };
+      return {
+        success: false,
+        errorCode: 'invalid_credentials',
+        error: 'Authentication failed. No verified user session was returned.',
+      };
     }
 
     const roleInfo = await verifyUserAdminRole(data.user);
@@ -716,9 +804,10 @@ export async function signInAdmin(
       return {
         success: false,
         isAdmin: false,
+        errorCode: roleInfo.deniedCode || 'not_authorized',
         error:
           roleInfo.deniedReason ||
-          'প্রবেশাধিকার সংরক্ষিত: আপনি সাধারণ ব্যবহারকারী হিসেবে লগইন করেছেন। Admin Dashboard-এ প্রবেশ করতে অনুমোদিত Admin Role আবশ্যক। (Access Denied)',
+          'Access Denied: This account is not authorized for the FINVOYAGE Admin Panel.',
       };
     }
 
@@ -735,6 +824,7 @@ export async function signInAdmin(
         success: false,
         user: data.user,
         isAdmin: true,
+        errorCode: 'mfa_required',
         mfaRequired: true,
         mfaMode,
         mfaStatus,
@@ -754,7 +844,11 @@ export async function signInAdmin(
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { success: false, error: `লগইন প্রক্রিয়ায় ত্রুটি (Online connection required): ${msg}` };
+    return {
+      success: false,
+      errorCode: 'network_or_config',
+      error: `Unable to complete Admin sign-in: ${msg}`,
+    };
   }
 }
 
@@ -963,6 +1057,7 @@ export async function verifyTotpAndCompleteAdminLogin(
       }
       return {
         success: false,
+        errorCode: 'mfa_failed',
         remainingCooldownSec: nextRate.remainingSeconds,
         mustReauthenticate: nextRate.mustReauthenticate,
         error: mapMfaErrorToFriendlyMessage(verifyErr?.message || 'Verification failed', nextRate),
@@ -975,6 +1070,7 @@ export async function verifyTotpAndCompleteAdminLogin(
       clearLocalAdminSessionState();
       return {
         success: false,
+        errorCode: 'mfa_failed',
         error: 'Supabase session did not upgrade to AAL2 after OTP verification. Please retry.',
       };
     }
@@ -999,6 +1095,7 @@ export async function verifyTotpAndCompleteAdminLogin(
     const msg = err instanceof Error ? err.message : String(err);
     return {
       success: false,
+      errorCode: 'mfa_failed',
       remainingCooldownSec: nextRate.remainingSeconds,
       mustReauthenticate: nextRate.mustReauthenticate,
       error: mapMfaErrorToFriendlyMessage(msg, nextRate),
@@ -1226,7 +1323,7 @@ export async function reVerifyAdminPassword(password: string): Promise<{
   success: boolean;
   error?: string;
 }> {
-  if (!password.trim()) {
+  if (!password || password.length === 0) {
     return { success: false, error: 'Current password is required.' };
   }
   try {
@@ -1234,7 +1331,7 @@ export async function reVerifyAdminPassword(password: string): Promise<{
     const supabase = getSupabase()!;
     const { error } = await supabase.auth.signInWithPassword({
       email: user.email || '',
-      password: password.trim(),
+      password,
     });
     if (error) {
       return { success: false, error: 'Incorrect password.' };
@@ -1294,13 +1391,18 @@ export async function validateCurrentAdminSession(): Promise<AdminAuthResult> {
   if (!isNetworkOnline()) {
     return {
       success: false,
+      errorCode: 'network_or_config',
       error: 'Offline: active internet connection to Supabase is required.',
     };
   }
 
   const supabase = getSupabase();
   if (!supabase) {
-    return { success: false, error: 'Supabase is not configured.' };
+    return {
+      success: false,
+      errorCode: 'network_or_config',
+      error: 'Supabase is not configured.',
+    };
   }
 
   let storedExpiresAt = 0;
@@ -1313,7 +1415,11 @@ export async function validateCurrentAdminSession(): Promise<AdminAuthResult> {
         (storedData.timestamp ? storedData.timestamp + SESSION_TTL_MS : 0);
       if (storedExpiresAt && Date.now() >= storedExpiresAt) {
         await signOutAdmin();
-        return { success: false, error: 'Admin session expired after 12 hours. Please sign in again.' };
+        return {
+          success: false,
+          errorCode: 'session_expired',
+          error: 'Admin session expired after 12 hours. Please sign in again.',
+        };
       }
     }
   } catch {
@@ -1328,7 +1434,11 @@ export async function validateCurrentAdminSession(): Promise<AdminAuthResult> {
 
       if (!roleInfo.isAdmin || !roleInfo.isActive) {
         await signOutAdmin();
-        return { success: false, error: roleInfo.deniedReason || 'Admin access revoked or inactive.' };
+        return {
+          success: false,
+          errorCode: roleInfo.deniedCode || 'not_authorized',
+          error: roleInfo.deniedReason || 'Admin access revoked or inactive.',
+        };
       }
 
       const mfaStatus = await getMfaAssuranceStatus();
@@ -1342,6 +1452,7 @@ export async function validateCurrentAdminSession(): Promise<AdminAuthResult> {
           success: false,
           user,
           isAdmin: true,
+          errorCode: 'mfa_required',
           mfaRequired: true,
           mfaMode,
           mfaStatus,
@@ -1393,14 +1504,13 @@ export async function changeAdminPassword(newPassword: string): Promise<{
   if (!isNetworkOnline()) {
     return { success: false, error: 'Offline: active Supabase connection is required.' };
   }
-  const cleanPassword = newPassword.trim();
-  if (cleanPassword.length < 8) {
+  if (!newPassword || newPassword.length < 8) {
     return { success: false, error: 'New password must be at least 8 characters long.' };
   }
   try {
     await requireAuthenticatedAdminAal2();
     const supabase = getSupabase()!;
-    const { error } = await supabase.auth.updateUser({ password: cleanPassword });
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
     if (error) {
       return { success: false, error: error.message };
     }
@@ -1411,7 +1521,7 @@ export async function changeAdminPassword(newPassword: string): Promise<{
 }
 
 /**
- * Triggers a Supabase Auth password reset email for an admin identifier.
+ * Triggers a Supabase Auth password reset email for an admin email address.
  */
 export async function requestAdminPasswordReset(identifier: string): Promise<{
   success: boolean;
@@ -1421,7 +1531,7 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
     return { success: false, error: 'Offline: active Supabase connection is required.' };
   }
   const cleanEmail = normalizeAdminIdentifier(identifier);
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  if (!cleanEmail || !isValidAdminEmail(cleanEmail)) {
     return { success: false, error: 'Please provide a valid admin email address.' };
   }
   const supabase = getSupabase();
@@ -1429,7 +1539,7 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
     return { success: false, error: 'Supabase client is not configured.' };
   }
   const redirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/admin` : undefined;
+    typeof window !== 'undefined' ? `${window.location.origin}/#admin` : undefined;
   const { error } = await supabase.auth.resetPasswordForEmail(
     cleanEmail,
     redirectTo ? { redirectTo } : undefined

@@ -3,7 +3,6 @@ import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
 import {
   getActiveAdminContext,
   hasSupabaseJwtSession,
-  isDesignatedSuperAdminEmail,
   normalizePermissions,
   requireAdminPermission,
   requireSuperAdmin,
@@ -877,8 +876,7 @@ export async function updateAdminAccountPermissions(
   const beforeIdentifier = beforeRow ? String(beforeRow.identifier || beforeRow.email || '') : '';
 
   if (beforeRow) {
-    const targetIsProtectedSuper =
-      beforeRow.role === 'super_admin' || isDesignatedSuperAdminEmail(beforeIdentifier);
+    const targetIsProtectedSuper = beforeRow.role === 'super_admin';
     if (targetIsProtectedSuper) {
       if (updates.role && updates.role !== 'super_admin') {
         throw new Error(
@@ -955,7 +953,7 @@ export async function resetSubAdminAccess(
   if (fetchErr || !beforeRow) {
     throw new Error(fetchErr?.message || 'Sub-Admin account not found.');
   }
-  if (beforeRow.role === 'super_admin' || isDesignatedSuperAdminEmail(targetEmail)) {
+  if (beforeRow.role === 'super_admin') {
     throw new Error('Security Guard: Super Admin accounts cannot be reset via Sub-Admin reset.');
   }
 
@@ -1003,8 +1001,8 @@ export async function resetSubAdminAccess(
 export async function deleteAdminAccount(adminId: string, email: string): Promise<void> {
   const ctx = requireSuperAdmin();
   assertOnline('Removing admin accounts');
-  if (email.toLowerCase() === ctx.email.toLowerCase() || isDesignatedSuperAdminEmail(email)) {
-    throw new Error('Safety rule: Protected Super Admin accounts cannot be removed.');
+  if (email.toLowerCase() === ctx.email.toLowerCase()) {
+    throw new Error('Safety rule: You cannot delete your own active Super Admin account.');
   }
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
@@ -1019,7 +1017,7 @@ export async function deleteAdminAccount(adminId: string, email: string): Promis
   const row = (rawRow as unknown as Record<string, any> | null) || null;
 
   const targetEmail = String(row?.identifier || row?.email || email || '');
-  if (row?.role === 'super_admin' || isDesignatedSuperAdminEmail(targetEmail)) {
+  if (row?.role === 'super_admin') {
     throw new Error('Safety rule: Super Admin accounts cannot be deleted.');
   }
 
@@ -1100,7 +1098,15 @@ export async function resetSubAdminMfa(
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
 
-  if (isDesignatedSuperAdminEmail(targetEmail)) {
+  const adminInfo = await getExposedTableInfo('admin_users');
+  const adminSafeSelect = buildSafeSelectClause('admin_users', adminInfo.columns);
+  const { data: rawRow } = await supabase
+    .from('admin_users')
+    .select(adminSafeSelect)
+    .eq('id', adminId)
+    .maybeSingle();
+  const row = (rawRow as unknown as Record<string, any> | null) || null;
+  if (row && String(row.role || '').toLowerCase() === 'super_admin') {
     throw new Error('Security Guard: Super Admin MFA cannot be reset via Sub-Admin MFA reset.');
   }
 
@@ -2638,7 +2644,11 @@ export async function resolveSignedStorageUrl(
     if (!signedMatch) return rawUrl;
     const [, bucket, encodedObjPath] = signedMatch;
     const objPath = decodeURIComponent(encodedObjPath);
-    if (bucket === 'payment-proofs' || bucket === 'support-attachments') {
+    if (
+      bucket === 'payment-proofs' ||
+      bucket === 'payment-receipts' ||
+      bucket === 'support-attachments'
+    ) {
       const { data } = await supabase.storage.from(bucket).createSignedUrl(objPath, 300);
       if (data?.signedUrl) return data.signedUrl;
     }
@@ -2648,7 +2658,12 @@ export async function resolveSignedStorageUrl(
   // Relative storage path
   const cleanPath = rawUrl.split('?')[0].replace(/^\/+/, '');
   const { data } = await supabase.storage.from(defaultBucket).createSignedUrl(cleanPath, 300);
-  return data?.signedUrl || rawUrl;
+  if (data?.signedUrl) return data.signedUrl;
+  if (defaultBucket === 'payment-proofs') {
+    const fallbackRes = await supabase.storage.from('payment-receipts').createSignedUrl(cleanPath, 300);
+    if (fallbackRes.data?.signedUrl) return fallbackRes.data.signedUrl;
+  }
+  return rawUrl;
 }
 
 /**

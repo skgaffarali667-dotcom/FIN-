@@ -288,16 +288,16 @@ export const DashboardSection: React.FC<DashboardSectionProps> = ({
         </div>
       )}
 
-      {/* Non-blocking Warning when Local Recovery Session has no Supabase Auth JWT */}
+      {/* Non-blocking Warning when Supabase Auth JWT session is unavailable */}
       {!hasSupabaseJwt && !isUnconfigured && (
         <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl flex items-start gap-3 text-amber-900 text-xs">
           <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <div className="flex-1">
             <h4 className="font-bold uppercase tracking-wider text-amber-800">
-              Supabase Auth JWT Token Not Active (Local Super Admin Session)
+              Supabase Auth JWT Session Inactive
             </h4>
             <p className="text-amber-800 mt-0.5 leading-relaxed">
-              You are signed in using local recovery mode without an active Supabase Auth JWT. Reads/writes protected by strict RLS or Storage APK uploads require registering/signing in with your email in Supabase Authentication &gt; Users.
+              An active Supabase Auth JWT session is required for RLS-protected reads/writes and Storage operations. Please sign out and sign in again with your authorized Supabase Auth admin account.
             </p>
           </div>
         </div>

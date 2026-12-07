@@ -21,6 +21,13 @@ export const DEFAULT_CLEAN_APP_SETTINGS: AppSettings = {
   is_maintenance_mode: false,
 };
 
+export const OFFICIAL_WEBSITE_URL = 'https://fin-two-lac.vercel.app/';
+export const OFFICIAL_WEBSITE_HOST = 'fin-two-lac.vercel.app';
+export const WHATSAPP_SUPPORT_NUMBER = '+91 7439784235';
+export const WHATSAPP_SUPPORT_MESSAGE = 'Hello FINVOYAGE Support, I need help with my account.';
+export const WHATSAPP_SUPPORT_URL =
+  'https://wa.me/917439784235?text=Hello%20FINVOYAGE%20Support%2C%20I%20need%20help%20with%20my%20account.';
+
 export function normalizeSupportTicketReplyHistory(
   rawHistory: unknown,
   fallback?: {

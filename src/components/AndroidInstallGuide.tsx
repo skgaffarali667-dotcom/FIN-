@@ -8,7 +8,13 @@ import {
   ChevronDown,
   Info,
   ExternalLink,
+  MessageCircle,
 } from 'lucide-react';
+import {
+  OFFICIAL_WEBSITE_HOST,
+  WHATSAPP_SUPPORT_NUMBER,
+  WHATSAPP_SUPPORT_URL,
+} from '../lib/finvoyageDomainHelpers';
 
 export const AndroidInstallGuide: React.FC = () => {
   const [openFaq, setOpenFaq] = useState<number | null>(null);
@@ -51,7 +57,7 @@ export const AndroidInstallGuide: React.FC = () => {
   const faqs = [
     {
       q: 'Why does Android say "File might be harmful"?',
-      a: 'Android displays this standard caution dialog for any APK file downloaded directly through a web browser rather than Google Play. Because FINVOYAGE distributes this official build directly on update.finvoyage.in, you can safely proceed by tapping "Download anyway". You can also verify the SHA-256 checksum below.',
+      a: `Android displays this standard caution dialog for any APK file downloaded directly through a web browser rather than Google Play. Because FINVOYAGE distributes this official build directly on ${OFFICIAL_WEBSITE_HOST}, you can safely proceed by tapping "Download anyway". You can also verify the SHA-256 checksum below.`,
     },
     {
       q: 'Will updating the APK delete my existing FINVOYAGE data?',
@@ -166,6 +172,29 @@ export const AndroidInstallGuide: React.FC = () => {
                 </div>
               );
             })}
+          </div>
+
+          <div className="mt-8 bg-emerald-50 border border-emerald-200 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                <MessageCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">Help &amp; Support</h4>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Need help with installation, bookings, deposits, or your account? Chat with FINVOYAGE Support on WhatsApp ({WHATSAPP_SUPPORT_NUMBER}).
+                </p>
+              </div>
+            </div>
+            <a
+              href={WHATSAPP_SUPPORT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>Chat on WhatsApp</span>
+            </a>
           </div>
         </div>
       </div>

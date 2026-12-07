@@ -18,7 +18,7 @@
 --   for buckets:
 --     1. finvoyage-apk-releases (public read, super_admin write)
 --     2. qr-codes (public read, qr_upi/payments/super_admin write)
---     3. payment-proofs (private; owner + payments/bookings/withdrawals/super_admin read)
+--     3. payment-proofs & payment-receipts (private; owner + payments/bookings/withdrawals/super_admin read)
 --     4. support-attachments (private; owner + support/super_admin read)
 -- ============================================================================
 
@@ -46,6 +46,13 @@ VALUES
     ARRAY['image/png', 'image/jpeg', 'image/jpg', 'image/webp']
   ),
   (
+    'payment-receipts',
+    'payment-receipts',
+    false,
+    10485760,
+    ARRAY['image/png', 'image/jpeg', 'image/jpg', 'image/webp']
+  ),
+  (
     'support-attachments',
     'support-attachments',
     false,
@@ -68,6 +75,8 @@ DROP POLICY IF EXISTS "Users upload own payment proofs" ON storage.objects;
 DROP POLICY IF EXISTS "Users upload payment proofs" ON storage.objects;
 DROP POLICY IF EXISTS "Admins & owners view payment proofs" ON storage.objects;
 DROP POLICY IF EXISTS "Admins and owners view payment proofs" ON storage.objects;
+DROP POLICY IF EXISTS "Users upload payment receipts" ON storage.objects;
+DROP POLICY IF EXISTS "Admins and owners view payment receipts" ON storage.objects;
 DROP POLICY IF EXISTS "Users upload support attachments" ON storage.objects;
 DROP POLICY IF EXISTS "Admins and owners view support attachments" ON storage.objects;
 
@@ -111,7 +120,7 @@ CREATE POLICY "Admins manage QR images"
     AND (public.has_admin_permission('qr_upi') OR public.has_admin_permission('payments') OR public.is_super_admin())
   );
 
--- 3. Payment Proofs (payment-proofs — private)
+-- 3. Payment Proofs & Receipts (payment-proofs & payment-receipts — private)
 CREATE POLICY "Users upload payment proofs"
   ON storage.objects
   FOR INSERT TO authenticated
@@ -122,6 +131,26 @@ CREATE POLICY "Admins and owners view payment proofs"
   FOR SELECT TO authenticated
   USING (
     bucket_id = 'payment-proofs'
+    AND (
+      public.has_admin_permission('payments')
+      OR public.has_admin_permission('bookings')
+      OR public.has_admin_permission('withdrawals')
+      OR public.is_super_admin()
+      OR owner = auth.uid()
+      OR auth.uid()::text = (storage.foldername(name))[1]
+    )
+  );
+
+CREATE POLICY "Users upload payment receipts"
+  ON storage.objects
+  FOR INSERT TO authenticated
+  WITH CHECK (bucket_id = 'payment-receipts' AND auth.uid() IS NOT NULL);
+
+CREATE POLICY "Admins and owners view payment receipts"
+  ON storage.objects
+  FOR SELECT TO authenticated
+  USING (
+    bucket_id = 'payment-receipts'
     AND (
       public.has_admin_permission('payments')
       OR public.has_admin_permission('bookings')

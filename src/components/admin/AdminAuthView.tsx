@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Lock,
@@ -57,7 +57,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   const [step, setStep] = useState<AuthStep>(
     pendingMfaSession ? pendingMfaSession.mode : 'credentials'
   );
-  const [identifier, setIdentifier] = useState(pendingMfaSession?.email || '');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
@@ -95,10 +95,12 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const isSubmittingCredentialsRef = useRef(false);
+  const enrollInFlightRef = useRef(false);
 
   // Sync if App.tsx detects an existing AAL1 Supabase session on mount/reload
   useEffect(() => {
-    if (!pendingMfaSession || step !== 'credentials') return;
+    if (!pendingMfaSession || step !== 'credentials' || isSubmittingCredentialsRef.current) return;
     setPendingEmail(pendingMfaSession.email);
     setPendingUserId(pendingMfaSession.userId);
     setMfaStatus(pendingMfaSession.mfaStatus);
@@ -129,6 +131,8 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   };
 
   const beginTotpEnrollment = async () => {
+    if (enrollInFlightRef.current) return;
+    enrollInFlightRef.current = true;
     setIsLoading(true);
     setErrorMessage(null);
     try {
@@ -164,6 +168,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
+      enrollInFlightRef.current = false;
       setIsLoading(false);
     }
   };
@@ -175,6 +180,9 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   ) => {
     clearEphemeralEnrollmentState();
     setRecoveryCodeInput('');
+    setIdentifier('');
+    setPassword('');
+    setShowPassword(false);
     await logAdminActivity({
       action: isFirstEnrollment ? 'admin_mfa_enrolled_login' : 'admin_login_mfa_verified',
       module: 'auth',
@@ -187,26 +195,28 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
 
   const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    isSubmittingCredentialsRef.current = true;
     setIsLoading(true);
     setErrorMessage(null);
 
-    const cleanId = identifier.trim();
-    const cleanPass = password.trim();
+    const cleanEmail = identifier.trim();
 
-    if (!cleanId || !cleanPass) {
-      setErrorMessage('Admin ID / Email এবং Password উভয়ই সঠিকভাবে লিখুন।');
+    if (!cleanEmail || !password || password.length === 0) {
+      setErrorMessage('Please enter both your authorized Admin email address and password.');
+      isSubmittingCredentialsRef.current = false;
       setIsLoading(false);
       return;
     }
 
     try {
-      const result = await signInAdmin(cleanId, cleanPass);
+      const result = await signInAdmin(cleanEmail, password);
 
       if (result.mfaRequired && result.user) {
-        setPendingEmail(result.user.email || cleanId);
+        setPendingEmail(result.user.email || cleanEmail);
         setPendingUserId(result.user.id);
         setMfaStatus(result.mfaStatus || null);
         setPassword('');
+        setShowPassword(false);
         setUseRecoveryMode(false);
         setOtpCode('');
 
@@ -219,23 +229,24 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
           setStep('enroll');
           await beginTotpEnrollment();
         }
-        setIsLoading(false);
         return;
       }
 
       if (!result.success) {
-        setErrorMessage(result.error || 'লগইন ব্যর্থ হয়েছে। সঠিক এডমিন আইডি ও পাসওয়ার্ড দিন।');
-        setIsLoading(false);
+        setErrorMessage(
+          result.error || 'Authentication failed. Check your Admin email and password.'
+        );
         return;
       }
 
       if (result.user && result.adminContext?.aal === 'aal2') {
-        await finalizeAdminEntry(result.user.email || cleanId, result.adminContext, false);
+        await finalizeAdminEntry(result.user.email || cleanEmail, result.adminContext, false);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      setErrorMessage(`লগইন ব্যর্থ হয়েছে: ${msg}`);
+      setErrorMessage(`Sign-in error: ${msg}`);
     } finally {
+      isSubmittingCredentialsRef.current = false;
       setIsLoading(false);
     }
   };
@@ -253,6 +264,12 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
         if (!res.success) {
           if (res.remainingCooldownSec) setCooldownSeconds(res.remainingCooldownSec);
           if (res.mustReauthenticate) {
+            setPassword('');
+            setShowPassword(false);
+            setOtpCode('');
+            setRecoveryCodeInput('');
+            setPendingEmail('');
+            setPendingUserId('');
             setStep('credentials');
             onPendingMfaCleared?.();
           }
@@ -279,6 +296,11 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
       if (!res.success) {
         if (res.remainingCooldownSec) setCooldownSeconds(res.remainingCooldownSec);
         if (res.mustReauthenticate) {
+          setPassword('');
+          setShowPassword(false);
+          setOtpCode('');
+          setPendingEmail('');
+          setPendingUserId('');
           setStep('credentials');
           onPendingMfaCleared?.();
         }
@@ -311,6 +333,10 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
         if (res.mustReauthenticate) {
           await cancelUnverifiedTotpEnrollment(enrollFactorId);
           clearEphemeralEnrollmentState();
+          setPassword('');
+          setShowPassword(false);
+          setPendingEmail('');
+          setPendingUserId('');
           setStep('credentials');
           onPendingMfaCleared?.();
         }
@@ -350,6 +376,15 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     clearEphemeralEnrollmentState();
     setGeneratedBackupCodes([]);
     setCompletedAuth(null);
+    setIdentifier('');
+    setPassword('');
+    setShowPassword(false);
+    setPendingEmail('');
+    setPendingUserId('');
+    setMfaStatus(null);
+    setSelectedFactorId('');
+    setUseRecoveryMode(false);
+    setRecoveryCodeInput('');
     await signOutAdmin();
     onPendingMfaCleared?.();
     setStep('credentials');
@@ -473,18 +508,23 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
         {step === 'credentials' && (
           <form onSubmit={handleCredentialsSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Admin ID / Email Address (এডমিন আইডি)
+              <label
+                htmlFor="admin-login-email"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Authorized Admin Email
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
-                  type="text"
+                  id="admin-login-email"
+                  name="email"
+                  type="email"
                   required
                   autoComplete="username"
                   value={identifier}
                   onChange={e => setIdentifier(e.target.value)}
-                  placeholder="skimraiali786@gmail.com অথবা authorized admin email"
+                  placeholder="authorized-admin@domain.com"
                   className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white"
                 />
               </div>
@@ -492,8 +532,11 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-semibold text-slate-700">
-                  Password (পাসওয়ার্ড)
+                <label
+                  htmlFor="admin-login-password"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Password
                 </label>
                 <button
                   type="button"
@@ -516,12 +559,14 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
               <div className="relative">
                 <Key className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  id="admin-login-password"
+                  name="password"
                   type={showPassword ? 'text' : 'password'}
                   required
                   autoComplete="current-password"
                   value={password}
                   onChange={e => setPassword(e.target.value)}
-                  placeholder="পাসওয়ার্ড লিখুন"
+                  placeholder="Enter your password"
                   className="w-full pl-9 pr-10 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white font-mono"
                 />
               </div>

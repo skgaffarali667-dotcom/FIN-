@@ -491,7 +491,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     APK Synced
                   </span>
                 </div>
-                <p className="text-[10px] text-slate-400 font-mono">update.finvoyage.in/admin</p>
+                <p className="text-[10px] text-slate-400 font-mono">fin-two-lac.vercel.app/admin</p>
               </div>
             </div>
           </div>

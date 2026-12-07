@@ -65,7 +65,7 @@ data class AppUpdateInfo(
 object FinvoyageUpdateChecker {
     private const val TAG = "FinvoyageUpdater"
 
-    // Connected to the SAME Supabase project as update.finvoyage.in
+    // Connected to the SAME Supabase project as fin-two-lac.vercel.app
     private const val SUPABASE_URL = "${supabaseUrl}"
     private const val SUPABASE_ANON_KEY = "${anonKey}"
 
@@ -185,6 +185,12 @@ import java.security.MessageDigest
 object ApkInstallManager {
     private const val SUPABASE_URL = "${supabaseUrl}"
     private const val SUPABASE_ANON_KEY = "${anonKey}"
+    const val OFFICIAL_DOWNLOAD_PAGE_URL = "https://fin-two-lac.vercel.app/"
+
+    fun openOfficialUpdatePage(activity: Activity) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(OFFICIAL_DOWNLOAD_PAGE_URL))
+        activity.startActivity(intent)
+    }
 
     fun showUpdateDialog(activity: Activity, updateInfo: AppUpdateInfo) {
         val sizeMb = String.format("%.1f MB", updateInfo.fileSizeBytes / (1024.0 * 1024.0))
@@ -193,6 +199,9 @@ object ApkInstallManager {
             .setMessage("Size: $sizeMb\\n\\nWhat's New:\\n\${updateInfo.releaseNotes}")
             .setPositiveButton("Download & Update") { _, _ ->
                 downloadAndInstall(activity, updateInfo)
+            }
+            .setNeutralButton("Open Update Page") { _, _ ->
+                openOfficialUpdatePage(activity)
             }
 
         if (updateInfo.forceUpdate) {

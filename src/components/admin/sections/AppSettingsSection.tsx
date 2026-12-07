@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Settings, Save, CheckCircle2, ShieldAlert, Loader2, X, Database, AlertTriangle } from 'lucide-react';
+import { Settings, Save, CheckCircle2, ShieldAlert, Loader2, X, Database, AlertTriangle, MessageCircle } from 'lucide-react';
 import { AppSettings } from '../../../types/finvoyage';
+import { WHATSAPP_SUPPORT_NUMBER, WHATSAPP_SUPPORT_URL } from '../../../lib/finvoyageDomainHelpers';
 import { fetchAppSettingsWithMeta, saveAppSettings } from '../../../lib/finvoyageService';
 
 export const AppSettingsSection: React.FC = () => {
@@ -265,7 +266,27 @@ export const AppSettingsSection: React.FC = () => {
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
               <div>
-                <label className="block text-xs font-bold text-slate-800 mb-1">WhatsApp Support</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-bold text-slate-800">WhatsApp Support</label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSupportWhatsapp(WHATSAPP_SUPPORT_NUMBER)}
+                      className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer"
+                    >
+                      Use {WHATSAPP_SUPPORT_NUMBER}
+                    </button>
+                    <a
+                      href={WHATSAPP_SUPPORT_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700"
+                    >
+                      <MessageCircle className="w-3 h-3" />
+                      <span>Test</span>
+                    </a>
+                  </div>
+                </div>
                 <input
                   type="text"
                   value={supportWhatsapp}

@@ -1,6 +1,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const DEFAULT_ALLOWED_ORIGINS = new Set([
+  'https://fin-two-lac.vercel.app',
   'https://update.finvoyage.in',
   'https://www.update.finvoyage.in',
   'https://finvoyage.in',
@@ -21,7 +22,7 @@ function buildCorsHeaders(req: Request): Record<string, string> {
     /^https:\/\/[a-z0-9-]+\.scf\.usercontent\.goog$/i.test(origin);
 
   return {
-    'Access-Control-Allow-Origin': isTrusted ? origin : 'https://update.finvoyage.in',
+    'Access-Control-Allow-Origin': isTrusted ? origin : 'https://fin-two-lac.vercel.app',
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Vary': 'Origin',

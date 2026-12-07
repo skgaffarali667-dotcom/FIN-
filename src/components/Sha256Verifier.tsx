@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ShieldCheck, ShieldAlert, Upload, CheckCircle2, FileCheck, Loader2 } from 'lucide-react';
 import { AppRelease } from '../types/release';
 import { calculateSha256, formatBytes } from '../lib/apkUtils';
+import { OFFICIAL_WEBSITE_HOST } from '../lib/finvoyageDomainHelpers';
 
 interface Sha256VerifierProps {
   latestRelease: AppRelease | null;
@@ -144,7 +145,7 @@ export const Sha256Verifier: React.FC<Sha256VerifierProps> = ({ latestRelease, a
                         Checksum Did Not Match Published Releases
                       </h4>
                       <p className="text-xs text-amber-800 mt-1">
-                        The calculated checksum does not match any official published FINVOYAGE release. Please ensure you downloaded the APK directly from <code>update.finvoyage.in</code>.
+                        The calculated checksum does not match any official published FINVOYAGE release. Please ensure you downloaded the APK directly from <code>{OFFICIAL_WEBSITE_HOST}</code>.
                       </p>
                     </div>
                   </div>

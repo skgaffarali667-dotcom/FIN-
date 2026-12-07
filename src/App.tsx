@@ -28,7 +28,7 @@ export default function App() {
 
   const applySessionCheckResult = (result: AdminAuthResult) => {
     if (result.success && result.user && result.adminContext?.aal === 'aal2') {
-      setAdminUser(result.user.email || 'admin@finvoyage.in');
+      setAdminUser(result.user.email || result.adminContext.email || '');
       setAdminContext(result.adminContext);
       setPendingMfaSession(null);
       return;

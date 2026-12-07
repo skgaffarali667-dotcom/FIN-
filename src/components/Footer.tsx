@@ -1,5 +1,10 @@
 import React from 'react';
-import { ShieldCheck, Lock, ExternalLink } from 'lucide-react';
+import { ShieldCheck, Lock, MessageCircle } from 'lucide-react';
+import {
+  OFFICIAL_WEBSITE_HOST,
+  WHATSAPP_SUPPORT_NUMBER,
+  WHATSAPP_SUPPORT_URL,
+} from '../lib/finvoyageDomainHelpers';
 import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
 
 interface FooterProps {
@@ -23,8 +28,8 @@ export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView }) =>
               <span className="font-extrabold text-slate-900 text-sm tracking-tight">FINVOYAGE</span>
             </div>
             <p className="text-slate-600 max-w-sm leading-relaxed mb-4">
-              Official APK Update & Download Distribution Portal for FINVOYAGE Android App.
-              Target host: <code className="font-mono text-blue-600">update.finvoyage.in</code>
+              Official APK Update &amp; Download Distribution Portal for FINVOYAGE Android App.
+              Target host: <code className="font-mono text-blue-600">{OFFICIAL_WEBSITE_HOST}</code>
             </p>
             <div className="flex items-center gap-2 text-slate-400">
               <ShieldCheck className="w-4 h-4 text-emerald-600" />
@@ -51,6 +56,17 @@ export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView }) =>
               <li>
                 <a href="#verify" className="hover:text-blue-600 transition-colors">Verify SHA-256 Checksum</a>
               </li>
+              <li>
+                <a
+                  href={WHATSAPP_SUPPORT_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-800 font-semibold transition-colors"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Help &amp; Support ({WHATSAPP_SUPPORT_NUMBER})</span>
+                </a>
+              </li>
             </ul>
           </div>
 
@@ -60,14 +76,25 @@ export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView }) =>
             <p className="text-slate-500 mb-3 leading-relaxed">
               Authorized release managers can sign in to upload new APK binaries and manage deployment flags.
             </p>
-            <button
-              type="button"
-              onClick={onToggleAdmin}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition-colors cursor-pointer"
-            >
-              <Lock className="w-3.5 h-3.5 text-blue-600" />
-              <span>{isAdminView ? 'Exit Admin Dashboard' : 'Open Admin Portal'}</span>
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={onToggleAdmin}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition-colors cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5 text-blue-600" />
+                <span>{isAdminView ? 'Exit Admin Dashboard' : 'Open Admin Portal'}</span>
+              </button>
+              <a
+                href={WHATSAPP_SUPPORT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium transition-colors"
+              >
+                <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                <span>WhatsApp Support</span>
+              </a>
+            </div>
           </div>
         </div>
 

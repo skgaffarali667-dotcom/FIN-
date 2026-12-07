@@ -452,6 +452,20 @@ BEGIN
       REVOKE UPDATE (admin_notes) ON public.fundora_users FROM anon;
     END IF;
   END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'users' AND c.relkind IN ('r', 'p', 'v')
+  ) THEN
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'password_hash'
+    ) THEN
+      REVOKE SELECT (password_hash) ON public.users FROM anon, authenticated;
+      REVOKE UPDATE (password_hash) ON public.users FROM anon, authenticated;
+    END IF;
+  END IF;
 END
 $$;
 

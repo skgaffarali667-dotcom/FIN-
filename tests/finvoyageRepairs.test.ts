@@ -14,6 +14,11 @@ import {
 } from '../src/lib/authService';
 import {
   DEFAULT_CLEAN_APP_SETTINGS,
+  OFFICIAL_WEBSITE_HOST,
+  OFFICIAL_WEBSITE_URL,
+  WHATSAPP_SUPPORT_MESSAGE,
+  WHATSAPP_SUPPORT_NUMBER,
+  WHATSAPP_SUPPORT_URL,
   appendSupportTicketReply,
   buildNotificationInsertPayload,
   countUserReferralsFromRecords,
@@ -294,6 +299,7 @@ test('Phase 2 APK Contract: canonical package ID is com.aistudio.finvoyage.bktix
   assert.match(migration07, /com\.aistudio\.finvoyage\.bktix/);
   assert.match(migration07, /'min_android_version',\s*r\.min_android_version/);
   assert.match(migration07, /REVOKE SELECT \(password_hash\) ON public\.fundora_users FROM anon, authenticated/);
+  assert.match(migration07, /REVOKE SELECT \(password_hash\) ON public\.users FROM anon, authenticated/);
   assert.match(migration07, /DROP POLICY IF EXISTS "Allow anon all on users" ON public\.fundora_users/);
   assert.match(migration07, /status = 'pending'/);
   assert.match(migration07, /verified_by IS NULL/);
@@ -460,4 +466,43 @@ test('Security & Integrity: mobile-auth-bridge avoids rawMobile filter injection
 
   const helpDesk = readProjectFile('src/components/admin/sections/HelpDeskSection.tsx');
   assert.match(helpDesk, /setSelectedTicket\(null\)/);
+});
+
+test('Production Alignment: WhatsApp Help & Support (+91 7439784235), fin-two-lac.vercel.app URLs, Edge CORS & payment-receipts storage', () => {
+  assert.equal(OFFICIAL_WEBSITE_URL, 'https://fin-two-lac.vercel.app/');
+  assert.equal(OFFICIAL_WEBSITE_HOST, 'fin-two-lac.vercel.app');
+  assert.equal(WHATSAPP_SUPPORT_NUMBER, '+91 7439784235');
+  assert.equal(WHATSAPP_SUPPORT_MESSAGE, 'Hello FINVOYAGE Support, I need help with my account.');
+  assert.equal(
+    WHATSAPP_SUPPORT_URL,
+    'https://wa.me/917439784235?text=Hello%20FINVOYAGE%20Support%2C%20I%20need%20help%20with%20my%20account.'
+  );
+
+  for (const uiFile of [
+    'src/components/Navbar.tsx',
+    'src/components/Footer.tsx',
+    'src/components/AndroidInstallGuide.tsx',
+    'src/components/admin/sections/HelpDeskSection.tsx',
+  ]) {
+    const content = readProjectFile(uiFile);
+    assert.match(content, /WHATSAPP_SUPPORT_URL/, `${uiFile} must render Help & Support WhatsApp link`);
+  }
+
+  const androidModal = readProjectFile('src/components/admin/AndroidIntegrationModal.tsx');
+  assert.match(androidModal, /https:\/\/fin-two-lac\.vercel\.app\//);
+  assert.match(androidModal, /openOfficialUpdatePage/);
+
+  for (const fnFile of [
+    'supabase/functions/create-admin-user/index.ts',
+    'supabase/functions/manage-admin-mfa/index.ts',
+    'supabase/functions/send-fcm-broadcast/index.ts',
+  ]) {
+    const fnSrc = readProjectFile(fnFile);
+    assert.match(fnSrc, /'https:\/\/fin-two-lac\.vercel\.app'/, `${fnFile} must allow https://fin-two-lac.vercel.app CORS origin`);
+  }
+
+  const serviceSrc = readProjectFile('src/lib/finvoyageService.ts');
+  assert.match(serviceSrc, /'payment-receipts'/);
+  const storageSql = readProjectFile('supabase/migrations/20261124_finvoyage_storage_policies_optional.sql');
+  assert.match(storageSql, /'payment-receipts'/);
 });

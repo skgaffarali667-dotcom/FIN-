@@ -35,7 +35,6 @@ import {
   resetSubAdminMfa,
   updateAdminAccountPermissions,
 } from '../../../lib/finvoyageService';
-import { isDesignatedSuperAdminEmail } from '../../../lib/authService';
 
 interface AdminManagementSectionProps {
   currentAdminEmail: string;
@@ -461,7 +460,7 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                       </button>
                     )}
 
-                    {!isSuper && !isDesignatedSuperAdminEmail(admin.email) && (
+                    {!isSuper && (
                       <button
                         onClick={() => setConfirmTarget({ mode: 'reset_mfa', admin })}
                         disabled={busyId === admin.id}
@@ -473,7 +472,7 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                       </button>
                     )}
 
-                    {!isSuper && !isDesignatedSuperAdminEmail(admin.email) && (
+                    {!isSuper && admin.email.toLowerCase() !== currentAdminEmail.toLowerCase() && (
                       <button
                         onClick={() => handleToggleActiveClick(admin)}
                         disabled={busyId === admin.id}
@@ -488,7 +487,7 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                       </button>
                     )}
 
-                    {!isSuper && !isDesignatedSuperAdminEmail(admin.email) && (
+                    {!isSuper && admin.email.toLowerCase() !== currentAdminEmail.toLowerCase() && (
                       <button
                         onClick={() => setConfirmTarget({ mode: 'delete', admin })}
                         disabled={busyId === admin.id}
@@ -585,7 +584,7 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                     required
                     value={newEmail}
                     onChange={e => setNewEmail(e.target.value)}
-                    placeholder="staff@finvoyage.in"
+                    placeholder="authorized-admin@domain.com"
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
@@ -734,10 +733,7 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                   <label className="block font-bold text-slate-800 mb-1">Role Level</label>
                   <select
                     value={editRole}
-                    disabled={
-                      editingAdmin.role === 'super_admin' ||
-                      isDesignatedSuperAdminEmail(editingAdmin.email)
-                    }
+                    disabled={editingAdmin.role === 'super_admin'}
                     onChange={e => setEditRole(e.target.value as AdminRole)}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 disabled:opacity-60 disabled:cursor-not-allowed"
                   >

@@ -1,0 +1,444 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// Minimal Web Storage shims before importing supabase/authService
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+if (typeof (globalThis as any).localStorage === 'undefined') {
+  (globalThis as any).localStorage = createMemoryStorage();
+}
+if (typeof (globalThis as any).sessionStorage === 'undefined') {
+  (globalThis as any).sessionStorage = createMemoryStorage();
+}
+
+const ROOT_DIR = path.resolve(import.meta.dirname, '..');
+
+function readProjectFile(relPath: string): string {
+  return fs.readFileSync(path.join(ROOT_DIR, relPath), 'utf8');
+}
+
+function createFakeJwt(claims: Record<string, unknown>): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(
+    JSON.stringify({
+      aud: 'authenticated',
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      ...claims,
+    })
+  ).toString('base64url');
+  return `${header}.${payload}.test_sig`;
+}
+
+async function setupMockSupabase(
+  handler: (url: string, init?: RequestInit) => Promise<{ status: number; body: unknown }>
+) {
+  const { saveSupabaseConfig, clearSupabaseConfig } = await import('../src/lib/supabase');
+  const { signOutAdmin } = await import('../src/lib/authService');
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const res = await handler(url, init);
+    return new Response(JSON.stringify(res.body), {
+      status: res.status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  localStorage.clear();
+  sessionStorage.clear();
+  saveSupabaseConfig(
+    'https://qpotumngfypjpaazbdgz.supabase.co',
+    createFakeJwt({ role: 'anon', ref: 'qpotumngfypjpaazbdgz' })
+  );
+
+  return async () => {
+    await signOutAdmin();
+    clearSupabaseConfig();
+    localStorage.clear();
+    sessionStorage.clear();
+    globalThis.fetch = originalFetch;
+  };
+}
+
+test('Scenario 1 & 2: Login form starts empty, hides password by default, and supports Show/Hide toggle', () => {
+  const authView = readProjectFile('src/components/admin/AdminAuthView.tsx');
+
+  // Initial email & password state must be empty strings (never pre-filled)
+  assert.match(authView, /const \[identifier, setIdentifier\] = useState\(''\)/);
+  assert.match(authView, /const \[password, setPassword\] = useState\(''\)/);
+  assert.match(authView, /const \[showPassword, setShowPassword\] = useState\(false\)/);
+
+  // Password field uses type={showPassword ? 'text' : 'password'} and password-manager attributes
+  assert.match(authView, /name="email"[\s\S]*?type="email"[\s\S]*?autoComplete="username"/);
+  assert.match(
+    authView,
+    /name="password"[\s\S]*?type=\{showPassword \? 'text' : 'password'\}[\s\S]*?autoComplete="current-password"/
+  );
+  assert.match(authView, /setShowPassword\(!showPassword\)/);
+});
+
+test('Scenario 10: Zero hardcoded admin emails, shortcuts, or password_hash UI exposure in src/', () => {
+  const authService = readProjectFile('src/lib/authService.ts');
+  const authView = readProjectFile('src/components/admin/AdminAuthView.tsx');
+  const appTsx = readProjectFile('src/App.tsx');
+  const finvoyageService = readProjectFile('src/lib/finvoyageService.ts');
+  const adminMgmt = readProjectFile('src/components/admin/sections/AdminManagementSection.tsx');
+  const sqlScripts = readProjectFile('src/lib/sqlScripts.ts');
+
+  for (const [name, content] of [
+    ['authService.ts', authService],
+    ['AdminAuthView.tsx', authView],
+    ['App.tsx', appTsx],
+    ['finvoyageService.ts', finvoyageService],
+    ['AdminManagementSection.tsx', adminMgmt],
+    ['sqlScripts.ts', sqlScripts],
+  ] as const) {
+    assert.doesNotMatch(content, /skimraiali786@gmail\.com/i, `${name} must not hardcode admin email`);
+    assert.doesNotMatch(content, /finvoyage2026@gmail\.com/i, `${name} must not hardcode admin email`);
+    assert.doesNotMatch(content, /skgaffarali667@gmail\.com/i, `${name} must not hardcode admin email`);
+    assert.doesNotMatch(content, /SUPER_ADMIN_EMAILS/, `${name} must not define SUPER_ADMIN_EMAILS`);
+    assert.doesNotMatch(content, /isDesignatedSuperAdminEmail/, `${name} must not bypass RBAC via email list`);
+  }
+
+  // Must not trim passwords or auto-suffix non-email shortcuts
+  assert.doesNotMatch(authService, /password\.trim\(/);
+  assert.doesNotMatch(authService, /newPassword\.trim\(/);
+  assert.doesNotMatch(authView, /password\.trim\(/);
+  assert.doesNotMatch(authService, /\$\{clean\}@gmail\.com/);
+});
+
+test('Scenario 3: Valid authorized Admin proceeds from password auth (AAL1) to TOTP MFA challenge without entering dashboard', async () => {
+  let queriedFundoraUsers = false;
+  let capturedSubmittedPassword = '';
+  const userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const aal1Jwt = createFakeJwt({ sub: userId, email: 'ops@example.com', aal: 'aal1' });
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/rest/v1/fundora_users')) {
+      queriedFundoraUsers = true;
+    }
+    if (url.includes('/auth/v1/token?grant_type=password')) {
+      const payload = JSON.parse(String(init?.body || '{}'));
+      capturedSubmittedPassword = payload.password;
+      return {
+        status: 200,
+        body: {
+          access_token: aal1Jwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'refresh-tok',
+          user: {
+            id: userId,
+            email: 'ops@example.com',
+            app_metadata: {},
+            user_metadata: { full_name: 'Ops Admin' },
+            factors: [
+              {
+                id: 'factor-1',
+                friendly_name: 'FINVOYAGE Authenticator',
+                factor_type: 'totp',
+                status: 'verified',
+              },
+            ],
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          id: userId,
+          email: 'ops@example.com',
+          app_metadata: {},
+          user_metadata: { full_name: 'Ops Admin' },
+          factors: [
+            {
+              id: 'factor-1',
+              friendly_name: 'FINVOYAGE Authenticator',
+              factor_type: 'totp',
+              status: 'verified',
+            },
+          ],
+        },
+      };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties: {
+                id: {},
+                identifier: {},
+                full_name: {},
+                role: {},
+                is_active: {},
+                permissions: {},
+              },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: {
+          id: 'adm-1',
+          identifier: 'ops@example.com',
+          full_name: 'Ops Admin',
+          role: 'super_admin',
+          is_active: true,
+          permissions: { dashboard: true },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return {
+        status: 200,
+        body: [
+          {
+            id: 'factor-1',
+            friendly_name: 'FINVOYAGE Authenticator',
+            factor_type: 'totp',
+            status: 'verified',
+          },
+        ],
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { signInAdmin, getActiveAdminContext } = await import('../src/lib/authService');
+    const res = await signInAdmin('ops@example.com', ' Secret#Pass123 ');
+
+    // Exact password preserved without trimming, and never queries fundora_users
+    assert.equal(capturedSubmittedPassword, ' Secret#Pass123 ');
+    assert.equal(queriedFundoraUsers, false);
+
+    // Must stop at MFA step (aal1 cannot grant dashboard entry)
+    assert.equal(res.success, false);
+    assert.equal(res.isAdmin, true);
+    assert.equal(res.mfaRequired, true);
+    assert.equal(res.mfaMode, 'challenge');
+    assert.equal(res.errorCode, 'mfa_required');
+    assert.equal(getActiveAdminContext(), null);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 4: Invalid login credentials fail cleanly without reading database password_hash', async () => {
+  let touchedRestTables = false;
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.includes('/rest/v1/fundora_users') || url.includes('/rest/v1/admin_users')) {
+      touchedRestTables = true;
+    }
+    if (url.includes('/auth/v1/token?grant_type=password')) {
+      return {
+        status: 400,
+        body: { error: 'invalid_grant', error_description: 'Invalid login credentials' },
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { signInAdmin, normalizeAdminIdentifier, isValidAdminEmail } = await import(
+      '../src/lib/authService'
+    );
+
+    // Non-email usernames must never be rewritten into hardcoded emails
+    assert.equal(normalizeAdminIdentifier('admin'), 'admin');
+    assert.equal(isValidAdminEmail('admin'), false);
+
+    const invalidInputRes = await signInAdmin('admin', 'wrong');
+    assert.equal(invalidInputRes.success, false);
+    assert.equal(invalidInputRes.errorCode, 'invalid_input');
+
+    const badCredRes = await signInAdmin('ops@example.com', 'wrong-password');
+    assert.equal(badCredRes.success, false);
+    assert.equal(badCredRes.errorCode, 'invalid_credentials');
+    assert.match(badCredRes.error || '', /Invalid email or password/i);
+    assert.equal(touchedRestTables, false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 5: Regular FINVOYAGE user in Auth (not in admin_users) is denied and signed out', async () => {
+  let signOutCalled = false;
+  const userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const aal1Jwt = createFakeJwt({ sub: userId, email: 'regular.user@example.com', aal: 'aal1' });
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.includes('/auth/v1/token?grant_type=password')) {
+      return {
+        status: 200,
+        body: {
+          access_token: aal1Jwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'refresh-tok',
+          user: {
+            id: userId,
+            email: 'regular.user@example.com',
+            app_metadata: {},
+            user_metadata: {},
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      signOutCalled = true;
+      return { status: 204, body: {} };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return { status: 200, body: { definitions: { admin_users: { properties: { id: {}, identifier: {}, role: {}, is_active: {}, permissions: {} } } } } };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return { status: 200, body: null };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { signInAdmin, getActiveAdminContext } = await import('../src/lib/authService');
+    const res = await signInAdmin('regular.user@example.com', 'UserPass#123');
+    assert.equal(res.success, false);
+    assert.equal(res.isAdmin, false);
+    assert.equal(res.errorCode, 'not_authorized');
+    assert.match(res.error || '', /not authorized/i);
+    assert.equal(signOutCalled, true);
+    assert.equal(getActiveAdminContext(), null);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 6: Inactive admin account (is_active: false) is rejected and signed out', async () => {
+  let signOutCalled = false;
+  const userId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const aal1Jwt = createFakeJwt({ sub: userId, email: 'disabled.admin@example.com', aal: 'aal1' });
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.includes('/auth/v1/token?grant_type=password')) {
+      return {
+        status: 200,
+        body: {
+          access_token: aal1Jwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'refresh-tok',
+          user: {
+            id: userId,
+            email: 'disabled.admin@example.com',
+            app_metadata: { role: 'super_admin' },
+            user_metadata: {},
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      signOutCalled = true;
+      return { status: 204, body: {} };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return { status: 200, body: { definitions: { admin_users: { properties: { id: {}, identifier: {}, role: {}, is_active: {}, permissions: {} } } } } };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: {
+          id: 'adm-disabled',
+          identifier: 'disabled.admin@example.com',
+          full_name: 'Disabled Admin',
+          role: 'admin',
+          is_active: false,
+          permissions: { dashboard: true },
+        },
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { signInAdmin, getActiveAdminContext } = await import('../src/lib/authService');
+    const res = await signInAdmin('disabled.admin@example.com', 'AdminPass#123');
+    assert.equal(res.success, false);
+    assert.equal(res.isAdmin, false);
+    assert.equal(res.errorCode, 'inactive');
+    assert.match(res.error || '', /inactive|disabled/i);
+    assert.equal(signOutCalled, true);
+    assert.equal(getActiveAdminContext(), null);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 7 & 8: Sub-Admin granular permissions, AAL2 route protection, and logout cleanup', async () => {
+  const { hasAdminPermission, normalizePermissions, signOutAdmin, getActiveAdminContext } =
+    await import('../src/lib/authService');
+
+  const subAdminCtx = {
+    email: 'sub@example.com',
+    userId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    fullName: 'Sub Admin',
+    role: 'admin' as const,
+    permissions: normalizePermissions({ bookings: true }, 'admin'),
+    isActive: true,
+    roleSource: 'public.admin_users',
+    sessionExpiresAt: Date.now() + 60_000,
+    aal: 'aal2' as const,
+  };
+
+  assert.equal(hasAdminPermission(subAdminCtx, 'bookings'), true);
+  assert.equal(hasAdminPermission(subAdminCtx, 'wallets'), false);
+  assert.equal(hasAdminPermission(subAdminCtx, 'apk_management'), false);
+
+  // Verify App.tsx rejects AdminDashboard mount unless verified at AAL2
+  const appSrc = readProjectFile('src/App.tsx');
+  assert.match(appSrc, /if \(!adminUser \|\| !adminContext \|\| adminContext\.aal !== 'aal2'\)/);
+
+  // Scenario 9: signOutAdmin clears stored context and auth view resets fields
+  localStorage.setItem(
+    'finvoyage_admin_session',
+    JSON.stringify({ email: 'sub@example.com', adminContext: subAdminCtx, expiresAt: Date.now() + 60_000 })
+  );
+  assert.ok(getActiveAdminContext());
+  await signOutAdmin();
+  assert.equal(getActiveAdminContext(), null);
+  assert.equal(localStorage.getItem('finvoyage_admin_session'), null);
+
+  const authView = readProjectFile('src/components/admin/AdminAuthView.tsx');
+  assert.match(authView, /handleCancelMfaAndSignOut[\s\S]*setIdentifier\(''\);[\s\S]*setPassword\(''\);/);
+});
