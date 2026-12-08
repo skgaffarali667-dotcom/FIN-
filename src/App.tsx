@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { AppRelease } from './types/release';
 import { fetchPublishedReleases, fetchAllReleasesAdmin, recordApkDownload } from './lib/releasesService';
 import { triggerAndroidFriendlyDownload } from './lib/apkUtils';
@@ -12,21 +12,52 @@ import { Footer } from './components/Footer';
 import { AdminAuthView, PendingMfaSessionState } from './components/admin/AdminAuthView';
 import { AdminDashboard } from './components/admin/AdminDashboard';
 import { getSupabase, isNetworkOnline } from './lib/supabase';
-import { validateCurrentAdminSession, signOutAdmin, AdminAuthResult } from './lib/authService';
+import {
+  validateCurrentAdminSession,
+  signOutAdmin,
+  extractRecoveryCallbackState,
+  AdminAuthResult,
+} from './lib/authService';
 import { AuthenticatedAdminContext } from './types/finvoyage';
 import { Loader2, WifiOff } from 'lucide-react';
 
+const INITIAL_RECOVERY_STATE =
+  typeof window !== 'undefined'
+    ? extractRecoveryCallbackState(window.location.search, window.location.hash)
+    : { isRecoveryCallback: false, hasRecoveryError: false };
+
 export default function App() {
-  const [isAdminView, setIsAdminView] = useState(false);
+  const [isAdminView, setIsAdminView] = useState(INITIAL_RECOVERY_STATE.isRecoveryCallback);
   const [adminUser, setAdminUser] = useState<string | null>(null);
   const [adminContext, setAdminContext] = useState<AuthenticatedAdminContext | null>(null);
   const [pendingMfaSession, setPendingMfaSession] = useState<PendingMfaSessionState | null>(null);
+  const [isPasswordRecoveryMode, setIsPasswordRecoveryMode] = useState(
+    INITIAL_RECOVERY_STATE.isRecoveryCallback
+  );
+  const [passwordRecoveryError, setPasswordRecoveryError] = useState<string | null>(
+    INITIAL_RECOVERY_STATE.hasRecoveryError
+      ? INITIAL_RECOVERY_STATE.errorMessage || 'Invalid or expired password recovery link.'
+      : null
+  );
+  const isPasswordRecoveryRef = useRef(INITIAL_RECOVERY_STATE.isRecoveryCallback);
   const [releases, setReleases] = useState<AppRelease[]>([]);
   const [releasesError, setReleasesError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isOnline, setIsOnline] = useState<boolean>(isNetworkOnline());
 
+  const clearPasswordRecoveryState = () => {
+    isPasswordRecoveryRef.current = false;
+    setIsPasswordRecoveryMode(false);
+    setPasswordRecoveryError(null);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', `${window.location.pathname}#admin`);
+    }
+  };
+
   const applySessionCheckResult = (result: AdminAuthResult) => {
+    if (isPasswordRecoveryRef.current) {
+      return;
+    }
     if (result.success && result.user && result.adminContext?.aal === 'aal2') {
       setAdminUser(result.user.email || result.adminContext.email || '');
       setAdminContext(result.adminContext);
@@ -53,7 +84,9 @@ export default function App() {
     const handleOnline = () => {
       setIsOnline(true);
       loadReleases();
-      validateCurrentAdminSession().then(applySessionCheckResult);
+      if (!isPasswordRecoveryRef.current) {
+        validateCurrentAdminSession().then(applySessionCheckResult);
+      }
     };
     const handleOffline = () => {
       setIsOnline(false);
@@ -77,21 +110,38 @@ export default function App() {
     handleHash();
     window.addEventListener('hashchange', handleHash);
 
-    // Verify current active session with strict Admin Role + AAL2 MFA + Permission check on load
-    validateCurrentAdminSession().then(applySessionCheckResult);
+    if (INITIAL_RECOVERY_STATE.isRecoveryCallback) {
+      setIsAdminView(true);
+      if (INITIAL_RECOVERY_STATE.hasRecoveryError && typeof window !== 'undefined') {
+        window.history.replaceState(null, '', `${window.location.pathname}#admin`);
+      }
+    } else {
+      // Verify current active session with strict Admin Role + AAL2 MFA + Permission check on load
+      validateCurrentAdminSession().then(applySessionCheckResult);
+    }
 
     const supabase = getSupabase();
     let authSubscription: { unsubscribe: () => void } | null = null;
     if (supabase) {
       const { data: listener } = supabase.auth.onAuthStateChange(async (event, session) => {
+        if (event === 'PASSWORD_RECOVERY') {
+          isPasswordRecoveryRef.current = true;
+          setIsPasswordRecoveryMode(true);
+          setPasswordRecoveryError(null);
+          setPendingMfaSession(null);
+          setAdminUser(null);
+          setAdminContext(null);
+          setIsAdminView(true);
+          return;
+        }
         if (event === 'SIGNED_OUT') {
           setAdminUser(null);
           setAdminContext(null);
           setPendingMfaSession(null);
           return;
         }
-        // Let AdminAuthView control completion of MFA_CHALLENGE_VERIFIED during interactive login/enrollment
-        if (event === 'MFA_CHALLENGE_VERIFIED') {
+        // Let AdminAuthView control completion of MFA_CHALLENGE_VERIFIED or active PASSWORD_RECOVERY
+        if (event === 'MFA_CHALLENGE_VERIFIED' || isPasswordRecoveryRef.current) {
           return;
         }
         if (session?.user) {
@@ -215,8 +265,12 @@ export default function App() {
           <AdminAuthView
             pendingMfaSession={pendingMfaSession}
             onPendingMfaCleared={() => setPendingMfaSession(null)}
+            passwordRecoveryMode={isPasswordRecoveryMode}
+            passwordRecoveryError={passwordRecoveryError}
+            onClearPasswordRecovery={clearPasswordRecoveryState}
             onAuthenticated={(email, ctx) => {
               if (ctx?.aal === 'aal2') {
+                clearPasswordRecoveryState();
                 setPendingMfaSession(null);
                 setAdminUser(email);
                 setAdminContext(ctx);
@@ -224,8 +278,13 @@ export default function App() {
               }
             }}
             onCancel={() => {
+              isPasswordRecoveryRef.current = false;
+              setIsPasswordRecoveryMode(false);
+              setPasswordRecoveryError(null);
               setIsAdminView(false);
-              window.location.hash = '';
+              if (typeof window !== 'undefined') {
+                window.history.replaceState(null, '', window.location.pathname);
+              }
             }}
           />
         </>

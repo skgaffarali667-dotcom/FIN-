@@ -1521,7 +1521,82 @@ export async function changeAdminPassword(newPassword: string): Promise<{
 }
 
 /**
- * Triggers a Supabase Auth password reset email for an admin email address.
+ * Builds the canonical recovery redirect URL for the current origin without pre-attaching
+ * a hash fragment that Supabase Auth implicit recovery tokens would overwrite.
+ */
+export function buildAdminRecoveryRedirectUrl(): string | undefined {
+  if (typeof window === 'undefined' || !window.location?.origin) return undefined;
+  return `${window.location.origin}/?admin_recovery=1`;
+}
+
+/**
+ * Inspects URL query/hash parameters for Supabase Auth password recovery callbacks or errors.
+ * Never logs or exposes token values.
+ */
+export function extractRecoveryCallbackState(
+  search?: string,
+  hash?: string
+): {
+  isRecoveryCallback: boolean;
+  hasRecoveryError: boolean;
+  errorMessage?: string;
+} {
+  const safeSearch =
+    typeof search === 'string'
+      ? search
+      : typeof window !== 'undefined'
+        ? window.location.search
+        : '';
+  const safeHash =
+    typeof hash === 'string'
+      ? hash
+      : typeof window !== 'undefined'
+        ? window.location.hash
+        : '';
+
+  const searchParams = new URLSearchParams(safeSearch.startsWith('?') ? safeSearch.slice(1) : safeSearch);
+  const rawHash = safeHash.startsWith('#') ? safeHash.slice(1) : safeHash;
+  const hashParams = new URLSearchParams(rawHash.includes('=') ? rawHash : '');
+
+  const isAdminRecoveryQuery = searchParams.get('admin_recovery') === '1';
+  const typeParam = (hashParams.get('type') || searchParams.get('type') || '').toLowerCase();
+  const hasCodeParam = Boolean(searchParams.get('code'));
+  const hasTokenHash = Boolean(searchParams.get('token_hash'));
+  const hasAccessTokenInHash = Boolean(hashParams.get('access_token'));
+
+  const errorCode = (hashParams.get('error_code') || searchParams.get('error_code') || '').toLowerCase();
+  const errorDesc = hashParams.get('error_description') || searchParams.get('error_description') || '';
+  const errorType = hashParams.get('error') || searchParams.get('error') || '';
+
+  const isRecoveryType = typeParam === 'recovery';
+  const isRecoveryCallback =
+    isRecoveryType ||
+    (isAdminRecoveryQuery && (hasCodeParam || hasTokenHash || hasAccessTokenInHash || Boolean(errorType || errorCode)));
+
+  if (errorType || errorCode || errorDesc) {
+    if (isAdminRecoveryQuery || isRecoveryType || /otp_expired|access_denied/i.test(errorCode)) {
+      const friendlyError =
+        errorCode === 'otp_expired'
+          ? 'This password recovery link has expired or has already been used. Please request a new recovery email.'
+          : errorDesc
+            ? `Password recovery link error: ${errorDesc.replace(/\+/g, ' ')}`
+            : 'Invalid or expired password recovery link. Please request a new recovery email.';
+      return {
+        isRecoveryCallback: true,
+        hasRecoveryError: true,
+        errorMessage: friendlyError,
+      };
+    }
+  }
+
+  return {
+    isRecoveryCallback,
+    hasRecoveryError: false,
+  };
+}
+
+/**
+ * Triggers an official Supabase Auth password reset email for an admin email address.
  */
 export async function requestAdminPasswordReset(identifier: string): Promise<{
   success: boolean;
@@ -1538,14 +1613,189 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
   if (!supabase) {
     return { success: false, error: 'Supabase client is not configured.' };
   }
-  const redirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/#admin` : undefined;
-  const { error } = await supabase.auth.resetPasswordForEmail(
-    cleanEmail,
-    redirectTo ? { redirectTo } : undefined
-  );
-  if (error) {
-    return { success: false, error: error.message };
+  try {
+    const redirectTo = buildAdminRecoveryRedirectUrl();
+    const { error } = await supabase.auth.resetPasswordForEmail(
+      cleanEmail,
+      redirectTo ? { redirectTo } : undefined
+    );
+    if (error) {
+      const msgLower = (error.message || '').toLowerCase();
+      if (/rate limit|too many|429|for security purposes/i.test(msgLower)) {
+        return {
+          success: false,
+          error: 'Too many recovery requests. Please wait a minute before requesting another reset email.',
+        };
+      }
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: unknown) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Unable to send password recovery email.',
+    };
   }
-  return { success: true };
+}
+
+/**
+ * Validates that an active Supabase recovery session belongs to an authorized active Admin/Super Admin
+ * (never grants access to regular users or bypasses MFA).
+ */
+export async function verifyRecoverySessionAdminAccess(): Promise<{
+  valid: boolean;
+  email?: string;
+  userId?: string;
+  requiresMfaStepUp?: boolean;
+  mfaStatus?: MfaAssuranceStatus;
+  error?: string;
+}> {
+  if (!isNetworkOnline()) {
+    return { valid: false, error: 'Offline: active Supabase connection is required for password recovery.' };
+  }
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { valid: false, error: 'Supabase client is not configured.' };
+  }
+
+  try {
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    const sessionUser = sessionData?.session?.user;
+    if (sessionErr || !sessionUser) {
+      return {
+        valid: false,
+        error: 'No active password recovery session found. Please open the link from your email or request a new reset email.',
+      };
+    }
+
+    const roleInfo = await verifyUserAdminRole(sessionUser);
+    if (!roleInfo.isAdmin || !roleInfo.isActive) {
+      await signOutAdmin();
+      return {
+        valid: false,
+        error:
+          roleInfo.deniedReason ||
+          'Access Denied: Only active authorized Admin accounts may use Admin password recovery.',
+      };
+    }
+
+    const mfaStatus = await getMfaAssuranceStatus();
+    const requiresMfaStepUp =
+      mfaStatus.verifiedTotpFactors.length > 0 && mfaStatus.currentLevel !== 'aal2';
+
+    return {
+      valid: true,
+      email: sessionUser.email || '',
+      userId: sessionUser.id,
+      requiresMfaStepUp,
+      mfaStatus,
+    };
+  } catch (err: unknown) {
+    return {
+      valid: false,
+      error: err instanceof Error ? err.message : 'Failed to validate password recovery session.',
+    };
+  }
+}
+
+/**
+ * Verifies an existing enrolled TOTP code during PASSWORD_RECOVERY if Supabase Auth
+ * requires AAL2 before updating the password.
+ */
+export async function stepUpRecoveryTotp(
+  factorId: string,
+  rawCode: string
+): Promise<{ success: boolean; error?: string }> {
+  const code = rawCode.replace(/\s+/g, '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    return { success: false, error: 'Please enter a valid 6-digit code from your Authenticator app.' };
+  }
+  if (!isNetworkOnline()) {
+    return { success: false, error: 'Offline: active Supabase connection is required.' };
+  }
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { success: false, error: 'Supabase client is not configured.' };
+  }
+
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const sessionUser = sessionData?.session?.user;
+    if (!sessionUser) {
+      return { success: false, error: 'Recovery session expired. Please request a new reset link.' };
+    }
+    const roleInfo = await verifyUserAdminRole(sessionUser);
+    if (!roleInfo.isAdmin || !roleInfo.isActive) {
+      await signOutAdmin();
+      return { success: false, error: roleInfo.deniedReason || 'Admin access revoked or inactive.' };
+    }
+
+    const { error } = await supabase.auth.mfa.challengeAndVerify({ factorId, code });
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Completes the official Supabase Auth password recovery flow by updating the authenticated
+ * Admin's password via `supabase.auth.updateUser({ password })`, then signs out cleanly
+ * so the Admin signs in fresh with the new password + full AAL2 MFA enforcement.
+ */
+export async function completeAdminPasswordRecovery(newPassword: string): Promise<{
+  success: boolean;
+  requiresMfaStepUp?: boolean;
+  mfaStatus?: MfaAssuranceStatus;
+  error?: string;
+}> {
+  if (!isNetworkOnline()) {
+    return { success: false, error: 'Offline: active Supabase connection is required.' };
+  }
+  if (!newPassword || newPassword.length < 8) {
+    return { success: false, error: 'New password must be at least 8 characters long.' };
+  }
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { success: false, error: 'Supabase client is not configured.' };
+  }
+
+  try {
+    const check = await verifyRecoverySessionAdminAccess();
+    if (!check.valid) {
+      return { success: false, error: check.error };
+    }
+
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      const msg = error.message || 'Unable to update password.';
+      const msgLower = msg.toLowerCase();
+      if (/aal2|insufficient_aal|mfa/i.test(msgLower) && check.mfaStatus?.verifiedTotpFactors.length) {
+        return {
+          success: false,
+          requiresMfaStepUp: true,
+          mfaStatus: check.mfaStatus,
+          error: 'Please enter your 6-digit Authenticator code to authorize changing your password.',
+        };
+      }
+      if (/same password|different from the old/i.test(msgLower)) {
+        return {
+          success: false,
+          error: 'New password must be different from your previous password.',
+        };
+      }
+      return { success: false, error: msg };
+    }
+
+    // Sign out recovery session so admin signs in cleanly with new password + full MFA gate
+    await signOutAdmin();
+    return { success: true };
+  } catch (err: unknown) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Unable to complete password recovery.',
+    };
+  }
 }

@@ -442,3 +442,133 @@ test('Scenario 7 & 8: Sub-Admin granular permissions, AAL2 route protection, and
   const authView = readProjectFile('src/components/admin/AdminAuthView.tsx');
   assert.match(authView, /handleCancelMfaAndSignOut[\s\S]*setIdentifier\(''\);[\s\S]*setPassword\(''\);/);
 });
+
+test('Scenario 11: Password recovery URL detection, redirect URL, and Forgot Password / PASSWORD_RECOVERY UI wiring', async () => {
+  const { extractRecoveryCallbackState } = await import('../src/lib/authService');
+
+  const implicitState = extractRecoveryCallbackState('?admin_recovery=1', '#access_token=tok&type=recovery');
+  assert.equal(implicitState.isRecoveryCallback, true);
+  assert.equal(implicitState.hasRecoveryError, false);
+
+  const pkceState = extractRecoveryCallbackState('?admin_recovery=1&code=abc123', '');
+  assert.equal(pkceState.isRecoveryCallback, true);
+  assert.equal(pkceState.hasRecoveryError, false);
+
+  const expiredState = extractRecoveryCallbackState(
+    '?admin_recovery=1',
+    '#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired'
+  );
+  assert.equal(expiredState.isRecoveryCallback, true);
+  assert.equal(expiredState.hasRecoveryError, true);
+  assert.match(expiredState.errorMessage || '', /expired/i);
+
+  const normalState = extractRecoveryCallbackState('', '#admin');
+  assert.equal(normalState.isRecoveryCallback, false);
+  assert.equal(normalState.hasRecoveryError, false);
+
+  const appSrc = readProjectFile('src/App.tsx');
+  assert.match(appSrc, /event === 'PASSWORD_RECOVERY'/);
+  assert.match(appSrc, /passwordRecoveryMode=\{isPasswordRecoveryMode\}/);
+
+  const authView = readProjectFile('src/components/admin/AdminAuthView.tsx');
+  assert.match(authView, /Forgot Password\?/);
+  assert.match(authView, /handleForgotPasswordSubmit/);
+  assert.match(authView, /handleResetPasswordSubmit/);
+  assert.doesNotMatch(authView, /newRecoveryPassword\.trim\(/);
+});
+
+test('Scenario 12: requestAdminPasswordReset & completeAdminPasswordRecovery enforce official Supabase flow and Admin RBAC', async () => {
+  const userId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const recoveryJwt = createFakeJwt({ sub: userId, email: 'ops@example.com', aal: 'aal1' });
+  let recoverCalledWithEmail = '';
+  let updatedPassword = '';
+  let signOutCalled = false;
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/auth/v1/recover')) {
+      const payload = JSON.parse(String(init?.body || '{}'));
+      recoverCalledWithEmail = payload.email || '';
+      return { status: 200, body: {} };
+    }
+    if (url.includes('/auth/v1/user')) {
+      if ((init?.method || 'GET').toUpperCase() === 'PUT') {
+        const payload = JSON.parse(String(init?.body || '{}'));
+        updatedPassword = payload.password || '';
+      }
+      return {
+        status: 200,
+        body: {
+          id: userId,
+          email: 'ops@example.com',
+          app_metadata: {},
+          user_metadata: { full_name: 'Ops Admin' },
+          factors: [],
+        },
+      };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties: { id: {}, identifier: {}, full_name: {}, role: {}, is_active: {}, permissions: {} },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: {
+          id: userId,
+          identifier: 'ops@example.com',
+          full_name: 'Ops Admin',
+          role: 'super_admin',
+          is_active: true,
+          permissions: { dashboard: true },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return { status: 200, body: [] };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      signOutCalled = true;
+      return { status: 204, body: {} };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { requestAdminPasswordReset, completeAdminPasswordRecovery } = await import(
+      '../src/lib/authService'
+    );
+    const { getSupabase } = await import('../src/lib/supabase');
+
+    const badReset = await requestAdminPasswordReset('not-an-email');
+    assert.equal(badReset.success, false);
+
+    const resetRes = await requestAdminPasswordReset('  OPS@Example.com  ');
+    assert.equal(resetRes.success, true);
+    assert.equal(recoverCalledWithEmail, 'ops@example.com');
+
+    // Seed an active recovery session in Supabase client memory
+    const sb = getSupabase()!;
+    await sb.auth.setSession({
+      access_token: recoveryJwt,
+      refresh_token: 'recovery-refresh',
+    });
+
+    const shortPw = await completeAdminPasswordRecovery('short');
+    assert.equal(shortPw.success, false);
+
+    const completeRes = await completeAdminPasswordRecovery(' NewStrong#Pass99 ');
+    assert.equal(completeRes.success, true);
+    assert.equal(updatedPassword, ' NewStrong#Pass99 ');
+    assert.equal(signOutCalled, true);
+  } finally {
+    await cleanup();
+  }
+});

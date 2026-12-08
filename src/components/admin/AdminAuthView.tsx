@@ -18,21 +18,32 @@ import {
   LogOut,
   Download,
   RefreshCw,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   cancelUnverifiedTotpEnrollment,
+  completeAdminPasswordRecovery,
   generateAdminRecoveryCodes,
   getOtpRateLimitState,
+  requestAdminPasswordReset,
   signInAdmin,
   signOutAdmin,
   startTotpMfaEnrollment,
+  stepUpRecoveryTotp,
   verifyRecoveryCodeAndCompleteAdminLogin,
+  verifyRecoverySessionAdminAccess,
   verifyTotpAndCompleteAdminLogin,
 } from '../../lib/authService';
 import { logAdminActivity } from '../../lib/finvoyageService';
 import { AuthenticatedAdminContext, MfaAssuranceStatus } from '../../types/finvoyage';
 
-type AuthStep = 'credentials' | 'challenge' | 'enroll' | 'recovery_codes_once';
+type AuthStep =
+  | 'credentials'
+  | 'forgot_password'
+  | 'reset_password'
+  | 'challenge'
+  | 'enroll'
+  | 'recovery_codes_once';
 
 export interface PendingMfaSessionState {
   mode: 'challenge' | 'enroll';
@@ -46,6 +57,9 @@ interface AdminAuthViewProps {
   onCancel: () => void;
   pendingMfaSession?: PendingMfaSessionState | null;
   onPendingMfaCleared?: () => void;
+  passwordRecoveryMode?: boolean;
+  passwordRecoveryError?: string | null;
+  onClearPasswordRecovery?: () => void;
 }
 
 export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
@@ -53,13 +67,34 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   onCancel,
   pendingMfaSession,
   onPendingMfaCleared,
+  passwordRecoveryMode = false,
+  passwordRecoveryError = null,
+  onClearPasswordRecovery,
 }) => {
   const [step, setStep] = useState<AuthStep>(
-    pendingMfaSession ? pendingMfaSession.mode : 'credentials'
+    passwordRecoveryMode
+      ? 'reset_password'
+      : pendingMfaSession
+        ? pendingMfaSession.mode
+        : 'credentials'
   );
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+
+  // Forgot Password / Recovery state (never hardcoded, never stores tokens or hashes)
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotSuccessMessage, setForgotSuccessMessage] = useState<string | null>(null);
+  const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [recoverySessionValid, setRecoverySessionValid] = useState(false);
+  const [recoverySessionChecking, setRecoverySessionChecking] = useState(false);
+  const [recoveryMfaRequired, setRecoveryMfaRequired] = useState(false);
+  const [recoveryMfaStatus, setRecoveryMfaStatus] = useState<MfaAssuranceStatus | null>(null);
+  const [recoveryOtpCode, setRecoveryOtpCode] = useState('');
+  const [newRecoveryPassword, setNewRecoveryPassword] = useState('');
+  const [confirmRecoveryPassword, setConfirmRecoveryPassword] = useState('');
+  const [showRecoveryPassword, setShowRecoveryPassword] = useState(false);
+  const [recoverySuccessBanner, setRecoverySuccessBanner] = useState<string | null>(null);
 
   const [pendingEmail, setPendingEmail] = useState(pendingMfaSession?.email || '');
   const [pendingUserId, setPendingUserId] = useState(pendingMfaSession?.userId || '');
@@ -98,9 +133,59 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   const isSubmittingCredentialsRef = useRef(false);
   const enrollInFlightRef = useRef(false);
 
+  // Sync if App.tsx detects a Supabase PASSWORD_RECOVERY callback
+  useEffect(() => {
+    if (!passwordRecoveryMode) return;
+    setStep('reset_password');
+    setPassword('');
+    setShowPassword(false);
+    setRecoverySuccessBanner(null);
+
+    if (passwordRecoveryError) {
+      setRecoverySessionValid(false);
+      setRecoverySessionChecking(false);
+      setErrorMessage(passwordRecoveryError);
+      return;
+    }
+
+    let cancelled = false;
+    setRecoverySessionChecking(true);
+    setErrorMessage(null);
+    void verifyRecoverySessionAdminAccess().then(res => {
+      if (cancelled) return;
+      setRecoverySessionChecking(false);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', `${window.location.pathname}#admin`);
+      }
+      if (!res.valid) {
+        setRecoverySessionValid(false);
+        setErrorMessage(
+          res.error ||
+            'Invalid or expired password recovery session. Please request a new reset email.'
+        );
+        return;
+      }
+      setRecoverySessionValid(true);
+      setRecoveryEmail(res.email || '');
+      setRecoveryMfaStatus(res.mfaStatus || null);
+      setRecoveryMfaRequired(Boolean(res.requiresMfaStepUp));
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [passwordRecoveryMode, passwordRecoveryError]);
+
   // Sync if App.tsx detects an existing AAL1 Supabase session on mount/reload
   useEffect(() => {
-    if (!pendingMfaSession || step !== 'credentials' || isSubmittingCredentialsRef.current) return;
+    if (
+      passwordRecoveryMode ||
+      !pendingMfaSession ||
+      step !== 'credentials' ||
+      isSubmittingCredentialsRef.current
+    ) {
+      return;
+    }
     setPendingEmail(pendingMfaSession.email);
     setPendingUserId(pendingMfaSession.userId);
     setMfaStatus(pendingMfaSession.mfaStatus);
@@ -111,7 +196,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
       setStep('enroll');
       void beginTotpEnrollment();
     }
-  }, [pendingMfaSession, step, enrollFactorId]);
+  }, [passwordRecoveryMode, pendingMfaSession, step, enrollFactorId]);
 
   // Cooldown countdown ticker
   useEffect(() => {
@@ -193,11 +278,134 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     onAuthenticated(email, context);
   };
 
+  const handleOpenForgotPassword = () => {
+    setErrorMessage(null);
+    setForgotSuccessMessage(null);
+    setRecoverySuccessBanner(null);
+    setForgotEmail(identifier.trim());
+    setStep('forgot_password');
+  };
+
+  const handleBackFromRecovery = async () => {
+    setIsLoading(true);
+    setErrorMessage(null);
+    setForgotSuccessMessage(null);
+    setNewRecoveryPassword('');
+    setConfirmRecoveryPassword('');
+    setShowRecoveryPassword(false);
+    setRecoveryOtpCode('');
+    setRecoveryMfaRequired(false);
+    setRecoverySessionValid(false);
+    if (step === 'reset_password') {
+      await signOutAdmin();
+      onClearPasswordRecovery?.();
+    }
+    setStep('credentials');
+    setIsLoading(false);
+  };
+
+  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsLoading(true);
+    setErrorMessage(null);
+    setForgotSuccessMessage(null);
+
+    try {
+      const res = await requestAdminPasswordReset(forgotEmail);
+      if (!res.success) {
+        setErrorMessage(res.error || 'Unable to send password recovery email.');
+        return;
+      }
+      setForgotSuccessMessage(
+        `If ${forgotEmail.trim().toLowerCase()} is registered in Supabase Auth, a password recovery email has been sent. Open the link from your Inbox (or Spam folder) to set a new password.`
+      );
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRecoveryMfaStepUpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const factorId = recoveryMfaStatus?.verifiedTotpFactors[0]?.id || '';
+    if (!factorId) {
+      setErrorMessage('No verified Authenticator factor found on this session.');
+      return;
+    }
+    setIsLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await stepUpRecoveryTotp(factorId, recoveryOtpCode);
+      if (!res.success) {
+        setErrorMessage(res.error || 'Invalid 6-digit Authenticator code.');
+        return;
+      }
+      setRecoveryOtpCode('');
+      setRecoveryMfaRequired(false);
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+
+    if (!newRecoveryPassword || newRecoveryPassword.length < 8) {
+      setErrorMessage('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newRecoveryPassword !== confirmRecoveryPassword) {
+      setErrorMessage('New password and confirmation password do not match.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await completeAdminPasswordRecovery(newRecoveryPassword);
+      if (!res.success) {
+        if (res.requiresMfaStepUp) {
+          setRecoveryMfaStatus(res.mfaStatus || recoveryMfaStatus);
+          setRecoveryMfaRequired(true);
+        }
+        setErrorMessage(res.error || 'Unable to update your password. Please try again.');
+        return;
+      }
+
+      const recoveredEmail = recoveryEmail;
+      setNewRecoveryPassword('');
+      setConfirmRecoveryPassword('');
+      setShowRecoveryPassword(false);
+      setRecoveryOtpCode('');
+      setRecoveryMfaRequired(false);
+      setRecoverySessionValid(false);
+      setRecoveryEmail('');
+      setPassword('');
+      setShowPassword(false);
+      if (recoveredEmail) {
+        setIdentifier(recoveredEmail);
+      }
+      onClearPasswordRecovery?.();
+      setRecoverySuccessBanner(
+        'Your Super Admin / Admin password has been updated securely via Supabase Auth. Sign in with your new password and verify 2FA.'
+      );
+      setStep('credentials');
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     isSubmittingCredentialsRef.current = true;
     setIsLoading(true);
     setErrorMessage(null);
+    setRecoverySuccessBanner(null);
 
     const cleanEmail = identifier.trim();
 
@@ -442,13 +650,24 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
         <div className="flex items-center justify-between mb-6">
           <button
             type="button"
-            onClick={step === 'credentials' ? onCancel : handleCancelMfaAndSignOut}
+            onClick={
+              step === 'credentials'
+                ? onCancel
+                : step === 'forgot_password' || step === 'reset_password'
+                  ? handleBackFromRecovery
+                  : handleCancelMfaAndSignOut
+            }
             className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
           >
             {step === 'credentials' ? (
               <>
                 <ArrowLeft className="w-4 h-4" />
                 <span>ডাউনলোড পেজে ফিরে যান</span>
+              </>
+            ) : step === 'forgot_password' || step === 'reset_password' ? (
+              <>
+                <ArrowLeft className="w-4 h-4" />
+                <span>Back to Admin Sign In</span>
               </>
             ) : (
               <>
@@ -458,10 +677,16 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
             )}
           </button>
 
-          {step !== 'credentials' && (
+          {(step === 'challenge' || step === 'enroll' || step === 'recovery_codes_once') && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 text-[10px] font-bold">
               <Smartphone className="w-3 h-3" />
               AAL2 2FA Required
+            </span>
+          )}
+          {(step === 'forgot_password' || step === 'reset_password') && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold">
+              <KeyRound className="w-3 h-3" />
+              Supabase Auth Recovery
             </span>
           )}
         </div>
@@ -471,6 +696,8 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
           <div className="w-12 h-12 bg-blue-50 text-blue-600 rounded-2xl flex items-center justify-center mx-auto mb-3 shadow-inner">
             {step === 'credentials' ? (
               <Lock className="w-6 h-6" />
+            ) : step === 'forgot_password' || step === 'reset_password' ? (
+              <KeyRound className="w-6 h-6" />
             ) : step === 'enroll' ? (
               <Smartphone className="w-6 h-6" />
             ) : step === 'recovery_codes_once' ? (
@@ -481,6 +708,8 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
           </div>
           <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">
             {step === 'credentials' && 'এডমিন লগইন (Admin Sign In)'}
+            {step === 'forgot_password' && 'Reset Admin Password'}
+            {step === 'reset_password' && 'Set New Admin Password'}
             {step === 'challenge' && 'Authenticator 2FA Verification'}
             {step === 'enroll' && 'Set Up Authenticator 2FA'}
             {step === 'recovery_codes_once' && 'Save Your MFA Recovery Codes'}
@@ -488,6 +717,12 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
           <p className="text-xs text-slate-500 mt-1">
             {step === 'credentials' &&
               'FINVOYAGE সেন্ট্রাল সুপার এডমিন ও পারমিশন-ভিত্তিক এডমিন কন্ট্রোল প্যানেল।'}
+            {step === 'forgot_password' &&
+              'Enter your authorized Admin email address to receive an official Supabase Auth password recovery link.'}
+            {step === 'reset_password' &&
+              (recoveryEmail
+                ? `Create a strong new password for authorized Admin account ${recoveryEmail}.`
+                : 'Verify your Supabase Auth recovery session to set a new Admin password.')}
             {step === 'challenge' &&
               `Enter the 6-digit code from Google or Microsoft Authenticator for ${pendingEmail}.`}
             {step === 'enroll' &&
@@ -496,6 +731,13 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
               'Store these single-use backup codes safely. They will not be shown again.'}
           </p>
         </div>
+
+        {recoverySuccessBanner && step === 'credentials' && (
+          <div className="mb-5 p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2.5 text-xs text-emerald-900">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div className="leading-relaxed font-medium">{recoverySuccessBanner}</div>
+          </div>
+        )}
 
         {errorMessage && (
           <div className="mb-5 p-3.5 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2.5 text-xs text-red-800">
@@ -570,6 +812,15 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
                   className="w-full pl-9 pr-10 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white font-mono"
                 />
               </div>
+              <div className="mt-1.5 flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleOpenForgotPassword}
+                  className="text-[11px] font-semibold text-blue-600 hover:text-blue-800 hover:underline cursor-pointer"
+                >
+                  Forgot Password?
+                </button>
+              </div>
             </div>
 
             <button
@@ -590,6 +841,213 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
               )}
             </button>
           </form>
+        )}
+
+        {/* STEP 1B: FORGOT PASSWORD REQUEST */}
+        {step === 'forgot_password' && (
+          <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
+            {forgotSuccessMessage && (
+              <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2.5 text-xs text-emerald-900">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <div className="leading-relaxed font-medium">{forgotSuccessMessage}</div>
+              </div>
+            )}
+
+            <div>
+              <label
+                htmlFor="admin-forgot-email"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Authorized Admin Email
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="admin-forgot-email"
+                  name="forgotEmail"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={forgotEmail}
+                  onChange={e => setForgotEmail(e.target.value)}
+                  placeholder="authorized-admin@domain.com"
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isLoading}
+              className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm rounded-lg shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70"
+            >
+              {isLoading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Sending Recovery Email...</span>
+                </>
+              ) : (
+                <>
+                  <Mail className="w-4 h-4" />
+                  <span>Send Password Recovery Email</span>
+                </>
+              )}
+            </button>
+          </form>
+        )}
+
+        {/* STEP 1C: PASSWORD RECOVERY CALLBACK (SET NEW PASSWORD) */}
+        {step === 'reset_password' && (
+          <div className="space-y-4">
+            {recoverySessionChecking ? (
+              <div className="py-8 text-center text-xs text-slate-500 space-y-2">
+                <Loader2 className="w-6 h-6 animate-spin text-blue-600 mx-auto" />
+                <p>Verifying Supabase Auth recovery session &amp; admin authorization...</p>
+              </div>
+            ) : !recoverySessionValid ? (
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMessage(null);
+                    setForgotSuccessMessage(null);
+                    onClearPasswordRecovery?.();
+                    setStep('forgot_password');
+                  }}
+                  className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm rounded-lg shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Mail className="w-4 h-4" />
+                  <span>Request a New Recovery Email</span>
+                </button>
+              </div>
+            ) : recoveryMfaRequired ? (
+              <form onSubmit={handleRecoveryMfaStepUpSubmit} className="space-y-4">
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                  Authenticator 2FA is active on your account. Enter a 6-digit code first before updating your password.
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    6-Digit Authenticator Code
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={recoveryOtpCode}
+                    onChange={e => setRecoveryOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="w-full py-3 px-4 text-center text-2xl font-mono font-bold tracking-[0.45em] bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={isLoading || recoveryOtpCode.length !== 6}
+                  className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm rounded-lg shadow-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {isLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Verifying 2FA...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Verify 2FA &amp; Continue</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label
+                      htmlFor="admin-recovery-new-password"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      New Password (min 8 characters)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowRecoveryPassword(!showRecoveryPassword)}
+                      className="text-[11px] text-blue-600 hover:text-blue-800 flex items-center gap-1 cursor-pointer"
+                    >
+                      {showRecoveryPassword ? (
+                        <>
+                          <EyeOff className="w-3 h-3" />
+                          <span>Hide</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="w-3 h-3" />
+                          <span>Show</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Key className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="admin-recovery-new-password"
+                      name="newPassword"
+                      type={showRecoveryPassword ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={newRecoveryPassword}
+                      onChange={e => setNewRecoveryPassword(e.target.value)}
+                      placeholder="Enter strong new password"
+                      className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="admin-recovery-confirm-password"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Confirm New Password
+                  </label>
+                  <div className="relative">
+                    <Key className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="admin-recovery-confirm-password"
+                      name="confirmPassword"
+                      type={showRecoveryPassword ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={confirmRecoveryPassword}
+                      onChange={e => setConfirmRecoveryPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white font-mono"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm rounded-lg shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70"
+                >
+                  {isLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Updating Password...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Update Password &amp; Continue to Login</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            )}
+          </div>
         )}
 
         {/* STEP 2A: TOTP CHALLENGE (OR RECOVERY CODE) */}
