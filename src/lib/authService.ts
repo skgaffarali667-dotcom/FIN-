@@ -1,4 +1,5 @@
 import { AuthMFAVerifyResponse, User } from '@supabase/supabase-js';
+import { OFFICIAL_WEBSITE_URL } from './finvoyageDomainHelpers';
 import { getSupabase, getSupabaseConfig, isNetworkOnline, normalizeSupabaseUrl } from './supabase';
 import {
   AdminPermissionKey,
@@ -1520,13 +1521,40 @@ export async function changeAdminPassword(newPassword: string): Promise<{
   }
 }
 
+export const CANONICAL_ADMIN_RECOVERY_URL = `${OFFICIAL_WEBSITE_URL.replace(/\/+$/, '')}/?admin_recovery=1`;
+
+function isLocalDevelopmentOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Builds the canonical recovery redirect URL for the current origin without pre-attaching
- * a hash fragment that Supabase Auth implicit recovery tokens would overwrite.
+ * Builds the password recovery redirectTo URL.
+ * - Production builds & non-local origins always use https://fin-two-lac.vercel.app/?admin_recovery=1
+ * - Localhost / 127.0.0.1 is supported strictly for local development mode.
  */
-export function buildAdminRecoveryRedirectUrl(): string | undefined {
-  if (typeof window === 'undefined' || !window.location?.origin) return undefined;
-  return `${window.location.origin}/?admin_recovery=1`;
+export function buildAdminRecoveryRedirectUrl(overrideOrigin?: string): string {
+  const viteEnv =
+    typeof import.meta !== 'undefined' &&
+    (import.meta as { env?: Record<string, string | boolean | undefined> }).env
+      ? (import.meta as { env: Record<string, string | boolean | undefined> }).env
+      : {};
+  const isProdBuild = viteEnv.PROD === true || viteEnv.PROD === 'true';
+
+  const candidateOrigin =
+    overrideOrigin ||
+    (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
+
+  if (!isProdBuild && candidateOrigin && isLocalDevelopmentOrigin(candidateOrigin)) {
+    const normalizedLocal = candidateOrigin.replace(/\/+$/, '');
+    return `${normalizedLocal}/?admin_recovery=1`;
+  }
+
+  return CANONICAL_ADMIN_RECOVERY_URL;
 }
 
 /**
@@ -1615,10 +1643,9 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
   }
   try {
     const redirectTo = buildAdminRecoveryRedirectUrl();
-    const { error } = await supabase.auth.resetPasswordForEmail(
-      cleanEmail,
-      redirectTo ? { redirectTo } : undefined
-    );
+    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+      redirectTo,
+    });
     if (error) {
       const msgLower = (error.message || '').toLowerCase();
       if (/rate limit|too many|429|for security purposes/i.test(msgLower)) {
@@ -1660,8 +1687,27 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
 
   try {
     const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-    const sessionUser = sessionData?.session?.user;
-    if (sessionErr || !sessionUser) {
+    let sessionUser = sessionData?.session?.user;
+
+    if (!sessionUser && typeof window !== 'undefined' && window.location?.search) {
+      const sp = new URLSearchParams(window.location.search);
+      const code = sp.get('code');
+      const tokenHash = sp.get('token_hash');
+      const typeParam = (sp.get('type') || '').toLowerCase();
+
+      if (code && sp.get('admin_recovery') === '1') {
+        const { data: exchanged } = await supabase.auth.exchangeCodeForSession(code);
+        sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
+      } else if (tokenHash && typeParam === 'recovery') {
+        const { data: verified } = await supabase.auth.verifyOtp({
+          token_hash: tokenHash,
+          type: 'recovery',
+        });
+        sessionUser = verified?.session?.user || verified?.user || undefined;
+      }
+    }
+
+    if ((sessionErr && !sessionUser) || !sessionUser) {
       return {
         valid: false,
         error: 'No active password recovery session found. Please open the link from your email or request a new reset email.',

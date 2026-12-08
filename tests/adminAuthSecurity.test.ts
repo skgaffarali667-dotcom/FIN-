@@ -444,7 +444,29 @@ test('Scenario 7 & 8: Sub-Admin granular permissions, AAL2 route protection, and
 });
 
 test('Scenario 11: Password recovery URL detection, redirect URL, and Forgot Password / PASSWORD_RECOVERY UI wiring', async () => {
-  const { extractRecoveryCallbackState } = await import('../src/lib/authService');
+  const { buildAdminRecoveryRedirectUrl, extractRecoveryCallbackState } = await import(
+    '../src/lib/authService'
+  );
+
+  // Production / preview / default origins must resolve strictly to canonical production URL
+  assert.equal(buildAdminRecoveryRedirectUrl(), 'https://fin-two-lac.vercel.app/?admin_recovery=1');
+  assert.equal(
+    buildAdminRecoveryRedirectUrl('https://fin-two-lac.vercel.app'),
+    'https://fin-two-lac.vercel.app/?admin_recovery=1'
+  );
+  assert.equal(
+    buildAdminRecoveryRedirectUrl('https://fin-preview-123.vercel.app'),
+    'https://fin-two-lac.vercel.app/?admin_recovery=1'
+  );
+  // Local dev keeps localhost / 127.0.0.1 support outside production build
+  assert.equal(
+    buildAdminRecoveryRedirectUrl('http://localhost:3000'),
+    'http://localhost:3000/?admin_recovery=1'
+  );
+  assert.equal(
+    buildAdminRecoveryRedirectUrl('http://127.0.0.1:3000'),
+    'http://127.0.0.1:3000/?admin_recovery=1'
+  );
 
   const implicitState = extractRecoveryCallbackState('?admin_recovery=1', '#access_token=tok&type=recovery');
   assert.equal(implicitState.isRecoveryCallback, true);
@@ -475,17 +497,27 @@ test('Scenario 11: Password recovery URL detection, redirect URL, and Forgot Pas
   assert.match(authView, /handleForgotPasswordSubmit/);
   assert.match(authView, /handleResetPasswordSubmit/);
   assert.doesNotMatch(authView, /newRecoveryPassword\.trim\(/);
+
+  // Every resetPasswordForEmail call in src/ must pass redirectTo
+  const finvoyageService = readProjectFile('src/lib/finvoyageService.ts');
+  assert.match(
+    finvoyageService,
+    /resetPasswordForEmail\(targetEmail,\s*\{\s*redirectTo:\s*buildAdminRecoveryRedirectUrl\(\)/
+  );
 });
 
 test('Scenario 12: requestAdminPasswordReset & completeAdminPasswordRecovery enforce official Supabase flow and Admin RBAC', async () => {
   const userId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
   const recoveryJwt = createFakeJwt({ sub: userId, email: 'ops@example.com', aal: 'aal1' });
   let recoverCalledWithEmail = '';
+  let recoverRedirectTo = '';
   let updatedPassword = '';
   let signOutCalled = false;
 
   const cleanup = await setupMockSupabase(async (url, init) => {
     if (url.includes('/auth/v1/recover')) {
+      const parsed = new URL(url);
+      recoverRedirectTo = parsed.searchParams.get('redirect_to') || '';
       const payload = JSON.parse(String(init?.body || '{}'));
       recoverCalledWithEmail = payload.email || '';
       return { status: 200, body: {} };
@@ -553,6 +585,7 @@ test('Scenario 12: requestAdminPasswordReset & completeAdminPasswordRecovery enf
     const resetRes = await requestAdminPasswordReset('  OPS@Example.com  ');
     assert.equal(resetRes.success, true);
     assert.equal(recoverCalledWithEmail, 'ops@example.com');
+    assert.equal(recoverRedirectTo, 'https://fin-two-lac.vercel.app/?admin_recovery=1');
 
     // Seed an active recovery session in Supabase client memory
     const sb = getSupabase()!;

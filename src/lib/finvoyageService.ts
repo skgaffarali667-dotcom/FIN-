@@ -1,6 +1,7 @@
 import { assertOnline, getSupabase, getSupabaseConfig, isNetworkOnline, normalizeSupabaseUrl } from './supabase';
 import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
 import {
+  buildAdminRecoveryRedirectUrl,
   getActiveAdminContext,
   hasSupabaseJwtSession,
   normalizePermissions,
@@ -977,7 +978,9 @@ export async function resetSubAdminAccess(
   let note = `Permissions reset to strict baseline (all module permissions disabled) and access enabled for ${targetEmail || adminId}.`;
 
   if (options?.sendPasswordResetEmail && targetEmail && targetEmail.includes('@')) {
-    const { error: pwErr } = await supabase.auth.resetPasswordForEmail(targetEmail);
+    const { error: pwErr } = await supabase.auth.resetPasswordForEmail(targetEmail, {
+      redirectTo: buildAdminRecoveryRedirectUrl(),
+    });
     if (!pwErr) {
       passwordResetSent = true;
       note = `Permissions reset to baseline and password recovery email dispatched to ${targetEmail}.`;
