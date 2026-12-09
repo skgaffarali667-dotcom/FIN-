@@ -1623,12 +1623,82 @@ export function extractRecoveryCallbackState(
   };
 }
 
+export interface AdminAuthErrorDetails {
+  message: string;
+  status?: number;
+  code?: string;
+  name?: string;
+  isServerSideSmtpOrAuthError: boolean;
+}
+
+/**
+ * Safely extracts non-sensitive diagnostic fields from a Supabase Auth error object.
+ * Never includes tokens, passwords, SMTP credentials, headers, or request payloads.
+ */
+export function extractSafeSupabaseAuthErrorDetails(err: unknown): AdminAuthErrorDetails {
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    message?: unknown;
+    msg?: unknown;
+    error_description?: unknown;
+    status?: unknown;
+    code?: unknown;
+    name?: unknown;
+  };
+
+  const rawMessage =
+    typeof errObj.message === 'string' && errObj.message.trim()
+      ? errObj.message.trim()
+      : typeof errObj.msg === 'string' && errObj.msg.trim()
+        ? errObj.msg.trim()
+        : typeof errObj.error_description === 'string' && errObj.error_description.trim()
+          ? errObj.error_description.trim()
+          : err instanceof Error && err.message
+            ? err.message
+            : 'Unable to send password recovery email.';
+
+  const status =
+    typeof errObj.status === 'number' && Number.isFinite(errObj.status)
+      ? errObj.status
+      : undefined;
+  const code =
+    typeof errObj.code === 'string' && errObj.code.trim() ? errObj.code.trim() : undefined;
+  const name =
+    typeof errObj.name === 'string' && errObj.name.trim()
+      ? errObj.name.trim()
+      : err instanceof Error && err.name
+        ? err.name
+        : undefined;
+
+  const isServerSideSmtpOrAuthError =
+    (typeof status === 'number' && status >= 500) ||
+    /error sending recovery email|unexpected_failure|smtp|mail/i.test(rawMessage);
+
+  return {
+    message: rawMessage,
+    status,
+    code,
+    name,
+    isServerSideSmtpOrAuthError,
+  };
+}
+
+const inFlightPasswordResets = new Map<
+  string,
+  Promise<{
+    success: boolean;
+    error?: string;
+    errorDetails?: AdminAuthErrorDetails;
+  }>
+>();
+
 /**
  * Triggers an official Supabase Auth password reset email for an admin email address.
+ * Never retries automatically, coalesces concurrent duplicate submissions, and exposes safe diagnostic metadata on error.
  */
 export async function requestAdminPasswordReset(identifier: string): Promise<{
   success: boolean;
   error?: string;
+  errorDetails?: AdminAuthErrorDetails;
 }> {
   if (!isNetworkOnline()) {
     return { success: false, error: 'Offline: active Supabase connection is required.' };
@@ -1641,28 +1711,56 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
   if (!supabase) {
     return { success: false, error: 'Supabase client is not configured.' };
   }
-  try {
-    const redirectTo = buildAdminRecoveryRedirectUrl();
-    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-      redirectTo,
-    });
-    if (error) {
-      const msgLower = (error.message || '').toLowerCase();
-      if (/rate limit|too many|429|for security purposes/i.test(msgLower)) {
+
+  const existingInFlight = inFlightPasswordResets.get(cleanEmail);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const promise = (async () => {
+    try {
+      const redirectTo = buildAdminRecoveryRedirectUrl();
+      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo,
+      });
+      if (error) {
+        const details = extractSafeSupabaseAuthErrorDetails(error);
+        const msgLower = details.message.toLowerCase();
+        if (/rate limit|too many|429|for security purposes/i.test(msgLower) || details.status === 429) {
+          return {
+            success: false,
+            error: 'Too many recovery requests. Please wait a minute before requesting another reset email.',
+            errorDetails: details,
+          };
+        }
+        if (details.isServerSideSmtpOrAuthError) {
+          return {
+            success: false,
+            error: `Supabase Auth server error${details.status ? ` (HTTP ${details.status})` : ''}: ${details.message}`,
+            errorDetails: details,
+          };
+        }
         return {
           success: false,
-          error: 'Too many recovery requests. Please wait a minute before requesting another reset email.',
+          error: details.message,
+          errorDetails: details,
         };
       }
-      return { success: false, error: error.message };
+      return { success: true };
+    } catch (err: unknown) {
+      const details = extractSafeSupabaseAuthErrorDetails(err);
+      return {
+        success: false,
+        error: details.message,
+        errorDetails: details,
+      };
+    } finally {
+      inFlightPasswordResets.delete(cleanEmail);
     }
-    return { success: true };
-  } catch (err: unknown) {
-    return {
-      success: false,
-      error: err instanceof Error ? err.message : 'Unable to send password recovery email.',
-    };
-  }
+  })();
+
+  inFlightPasswordResets.set(cleanEmail, promise);
+  return promise;
 }
 
 /**
@@ -1688,6 +1786,7 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
   try {
     const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
     let sessionUser = sessionData?.session?.user;
+    let callbackExchangeError: string | null = null;
 
     if (!sessionUser && typeof window !== 'undefined' && window.location?.search) {
       const sp = new URLSearchParams(window.location.search);
@@ -1695,14 +1794,23 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
       const tokenHash = sp.get('token_hash');
       const typeParam = (sp.get('type') || '').toLowerCase();
 
-      if (code && sp.get('admin_recovery') === '1') {
-        const { data: exchanged } = await supabase.auth.exchangeCodeForSession(code);
+      if (code && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) {
+        const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+        if (exchangeErr) {
+          const msg = exchangeErr.message || 'Recovery code verification failed.';
+          callbackExchangeError = /code verifier|both auth code and code verifier/i.test(msg)
+            ? 'This recovery link must be opened in the same browser where you requested it (PKCE verification failed). Please request a new reset email here.'
+            : msg;
+        }
         sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
       } else if (tokenHash && typeParam === 'recovery') {
-        const { data: verified } = await supabase.auth.verifyOtp({
+        const { data: verified, error: verifyErr } = await supabase.auth.verifyOtp({
           token_hash: tokenHash,
           type: 'recovery',
         });
+        if (verifyErr) {
+          callbackExchangeError = verifyErr.message || 'Recovery token verification failed.';
+        }
         sessionUser = verified?.session?.user || verified?.user || undefined;
       }
     }
@@ -1710,7 +1818,9 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
     if ((sessionErr && !sessionUser) || !sessionUser) {
       return {
         valid: false,
-        error: 'No active password recovery session found. Please open the link from your email or request a new reset email.',
+        error:
+          callbackExchangeError ||
+          'No active password recovery session found. Please open the link from your email or request a new reset email.',
       };
     }
 

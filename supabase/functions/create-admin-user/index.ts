@@ -2,6 +2,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   'https://fin-two-lac.vercel.app',
+  'https://finvoyage.xyz',
+  'https://www.finvoyage.xyz',
   'https://update.finvoyage.in',
   'https://www.update.finvoyage.in',
   'https://finvoyage.in',

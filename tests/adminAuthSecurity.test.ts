@@ -605,3 +605,163 @@ test('Scenario 12: requestAdminPasswordReset & completeAdminPasswordRecovery enf
     await cleanup();
   }
 });
+
+test('Scenario 13: HTTP 500 Error sending recovery email surfaces safe diagnostics without automatic retries', async () => {
+  let recoverAttempts = 0;
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.includes('/auth/v1/recover')) {
+      recoverAttempts += 1;
+      return {
+        status: 500,
+        body: {
+          code: 500,
+          error_code: 'unexpected_failure',
+          msg: 'Error sending recovery email',
+        },
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { requestAdminPasswordReset, extractSafeSupabaseAuthErrorDetails } = await import(
+      '../src/lib/authService'
+    );
+
+    const res = await requestAdminPasswordReset('ops@example.com');
+    assert.equal(recoverAttempts, 1, 'Must never automatically retry /auth/v1/recover');
+    assert.equal(res.success, false);
+    assert.match(res.error || '', /HTTP 500/);
+    assert.match(res.error || '', /Error sending recovery email/);
+    assert.ok(res.errorDetails);
+    assert.equal(res.errorDetails?.status, 500);
+    assert.equal(res.errorDetails?.name, 'AuthRetryableFetchError');
+    assert.equal(res.errorDetails?.message, 'Error sending recovery email');
+    assert.equal(res.errorDetails?.isServerSideSmtpOrAuthError, true);
+
+    const safeExtracted = extractSafeSupabaseAuthErrorDetails({
+      message: 'SMTP auth rejected',
+      status: 500,
+      code: 'unexpected_failure',
+      name: 'AuthApiError',
+      secretToken: 'should_not_appear',
+    });
+    assert.deepEqual(safeExtracted, {
+      message: 'SMTP auth rejected',
+      status: 500,
+      code: 'unexpected_failure',
+      name: 'AuthApiError',
+      isServerSideSmtpOrAuthError: true,
+    });
+
+    const authView = readProjectFile('src/components/admin/AdminAuthView.tsx');
+    assert.match(authView, /Supabase Auth Error Diagnostics/);
+    assert.match(authView, /forgotErrorDetails\.status/);
+    assert.match(authView, /forgotErrorDetails\.code/);
+    assert.match(authView, /forgotErrorDetails\.name/);
+    assert.match(authView, /forgotErrorDetails\.message/);
+    assert.match(authView, /forgotInFlightRef/);
+    assert.match(authView, /resetInFlightRef/);
+    assert.match(authView, /forgotCooldownSeconds/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 14: Concurrent requestAdminPasswordReset calls coalesce to a single /auth/v1/recover request', async () => {
+  let recoverCalls = 0;
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.includes('/auth/v1/recover')) {
+      recoverCalls += 1;
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return { status: 200, body: {} };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { requestAdminPasswordReset } = await import('../src/lib/authService');
+
+    const [r1, r2, r3] = await Promise.all([
+      requestAdminPasswordReset('ops@example.com'),
+      requestAdminPasswordReset('  OPS@Example.com '),
+      requestAdminPasswordReset('ops@example.com'),
+    ]);
+
+    assert.equal(recoverCalls, 1, 'Concurrent identical recovery requests must coalesce to 1 network request');
+    assert.equal(r1.success, true);
+    assert.equal(r2.success, true);
+    assert.equal(r3.success, true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 15: verifyRecoverySessionAdminAccess rejects non-admin recovery sessions, surfaces verifyOtp/PKCE errors, and Edge CORS includes finvoyage.xyz', async () => {
+  const regularUserId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const regularJwt = createFakeJwt({ sub: regularUserId, email: 'user@example.com', aal: 'aal1' });
+  let signOutCalled = false;
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          id: regularUserId,
+          email: 'user@example.com',
+          app_metadata: {},
+          user_metadata: {},
+          factors: [],
+        },
+      };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: { definitions: { admin_users: { properties: { id: {}, identifier: {}, role: {}, is_active: {} } } } },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return { status: 200, body: null };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      signOutCalled = true;
+      return { status: 204, body: {} };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { verifyRecoverySessionAdminAccess } = await import('../src/lib/authService');
+    const { getSupabase } = await import('../src/lib/supabase');
+
+    const sb = getSupabase()!;
+    await sb.auth.setSession({
+      access_token: regularJwt,
+      refresh_token: 'regular-refresh',
+    });
+
+    const denied = await verifyRecoverySessionAdminAccess();
+    assert.equal(denied.valid, false);
+    assert.match(denied.error || '', /Access Denied|not authorized/i);
+    assert.equal(signOutCalled, true);
+
+    const authServiceSrc = readProjectFile('src/lib/authService.ts');
+    assert.match(authServiceSrc, /callbackExchangeError/);
+    assert.match(authServiceSrc, /sp\.get\('admin_recovery'\) === '1' \|\| typeParam === 'recovery'/);
+
+    for (const fnFile of [
+      'supabase/functions/create-admin-user/index.ts',
+      'supabase/functions/manage-admin-mfa/index.ts',
+      'supabase/functions/send-fcm-broadcast/index.ts',
+    ]) {
+      const fnSrc = readProjectFile(fnFile);
+      assert.match(fnSrc, /'https:\/\/finvoyage\.xyz'/, `${fnFile} must allow https://finvoyage.xyz`);
+      assert.match(fnSrc, /'https:\/\/www\.finvoyage\.xyz'/, `${fnFile} must allow https://www.finvoyage.xyz`);
+    }
+  } finally {
+    await cleanup();
+  }
+});

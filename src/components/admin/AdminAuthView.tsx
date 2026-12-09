@@ -21,8 +21,10 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import {
+  AdminAuthErrorDetails,
   cancelUnverifiedTotpEnrollment,
   completeAdminPasswordRecovery,
+  extractSafeSupabaseAuthErrorDetails,
   generateAdminRecoveryCodes,
   getOtpRateLimitState,
   requestAdminPasswordReset,
@@ -85,6 +87,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   // Forgot Password / Recovery state (never hardcoded, never stores tokens or hashes)
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotSuccessMessage, setForgotSuccessMessage] = useState<string | null>(null);
+  const [forgotErrorDetails, setForgotErrorDetails] = useState<AdminAuthErrorDetails | null>(null);
   const [recoveryEmail, setRecoveryEmail] = useState('');
   const [recoverySessionValid, setRecoverySessionValid] = useState(false);
   const [recoverySessionChecking, setRecoverySessionChecking] = useState(false);
@@ -130,8 +133,12 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const [forgotCooldownSeconds, setForgotCooldownSeconds] = useState(0);
   const isSubmittingCredentialsRef = useRef(false);
   const enrollInFlightRef = useRef(false);
+  const forgotInFlightRef = useRef(false);
+  const recoveryMfaInFlightRef = useRef(false);
+  const resetInFlightRef = useRef(false);
 
   // Sync if App.tsx detects a Supabase PASSWORD_RECOVERY callback
   useEffect(() => {
@@ -198,7 +205,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     }
   }, [passwordRecoveryMode, pendingMfaSession, step, enrollFactorId]);
 
-  // Cooldown countdown ticker
+  // Cooldown countdown tickers
   useEffect(() => {
     if (cooldownSeconds <= 0) return;
     const timer = window.setInterval(() => {
@@ -206,6 +213,14 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [cooldownSeconds]);
+
+  useEffect(() => {
+    if (forgotCooldownSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setForgotCooldownSeconds(prev => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [forgotCooldownSeconds]);
 
   const clearEphemeralEnrollmentState = () => {
     setEnrollFactorId('');
@@ -281,6 +296,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   const handleOpenForgotPassword = () => {
     setErrorMessage(null);
     setForgotSuccessMessage(null);
+    setForgotErrorDetails(null);
     setRecoverySuccessBanner(null);
     setForgotEmail(identifier.trim());
     setStep('forgot_password');
@@ -290,6 +306,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     setIsLoading(true);
     setErrorMessage(null);
     setForgotSuccessMessage(null);
+    setForgotErrorDetails(null);
     setNewRecoveryPassword('');
     setConfirmRecoveryPassword('');
     setShowRecoveryPassword(false);
@@ -306,33 +323,49 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
 
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (forgotInFlightRef.current || forgotCooldownSeconds > 0) return;
+    forgotInFlightRef.current = true;
     setIsLoading(true);
     setErrorMessage(null);
     setForgotSuccessMessage(null);
+    setForgotErrorDetails(null);
 
     try {
       const res = await requestAdminPasswordReset(forgotEmail);
       if (!res.success) {
         setErrorMessage(res.error || 'Unable to send password recovery email.');
+        setForgotErrorDetails(res.errorDetails || null);
+        if (
+          res.errorDetails?.status === 429 ||
+          /rate limit|too many|429/i.test(res.error || '')
+        ) {
+          setForgotCooldownSeconds(60);
+        }
         return;
       }
+      setForgotCooldownSeconds(60);
       setForgotSuccessMessage(
         `If ${forgotEmail.trim().toLowerCase()} is registered in Supabase Auth, a password recovery email has been sent. Open the link from your Inbox (or Spam folder) to set a new password.`
       );
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      const details = extractSafeSupabaseAuthErrorDetails(err);
+      setErrorMessage(details.message);
+      setForgotErrorDetails(details);
     } finally {
+      forgotInFlightRef.current = false;
       setIsLoading(false);
     }
   };
 
   const handleRecoveryMfaStepUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (recoveryMfaInFlightRef.current) return;
     const factorId = recoveryMfaStatus?.verifiedTotpFactors[0]?.id || '';
     if (!factorId) {
       setErrorMessage('No verified Authenticator factor found on this session.');
       return;
     }
+    recoveryMfaInFlightRef.current = true;
     setIsLoading(true);
     setErrorMessage(null);
     try {
@@ -346,12 +379,14 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
+      recoveryMfaInFlightRef.current = false;
       setIsLoading(false);
     }
   };
 
   const handleResetPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (resetInFlightRef.current) return;
     setErrorMessage(null);
 
     if (!newRecoveryPassword || newRecoveryPassword.length < 8) {
@@ -363,6 +398,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
       return;
     }
 
+    resetInFlightRef.current = true;
     setIsLoading(true);
     try {
       const res = await completeAdminPasswordRecovery(newRecoveryPassword);
@@ -396,6 +432,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
+      resetInFlightRef.current = false;
       setIsLoading(false);
     }
   };
@@ -853,6 +890,39 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
               </div>
             )}
 
+            {forgotErrorDetails && (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-700 space-y-1.5">
+                <div className="font-bold text-slate-900 uppercase tracking-wide text-[10px]">
+                  Supabase Auth Error Diagnostics
+                </div>
+                <div className="grid grid-cols-[72px_1fr] gap-y-1 font-mono text-[11px]">
+                  <span className="text-slate-500">status:</span>
+                  <span className="font-semibold text-slate-900">
+                    {forgotErrorDetails.status !== undefined ? String(forgotErrorDetails.status) : 'n/a'}
+                  </span>
+                  <span className="text-slate-500">name:</span>
+                  <span className="font-semibold text-slate-900">
+                    {forgotErrorDetails.name || 'AuthError'}
+                  </span>
+                  <span className="text-slate-500">code:</span>
+                  <span className="font-semibold text-slate-900">
+                    {forgotErrorDetails.code || 'none (not exposed on HTTP 500 by client)'}
+                  </span>
+                  <span className="text-slate-500">message:</span>
+                  <span className="font-semibold text-red-700 break-words">
+                    {forgotErrorDetails.message}
+                  </span>
+                </div>
+                {forgotErrorDetails.isServerSideSmtpOrAuthError && (
+                  <p className="pt-1 text-[11px] text-amber-800 leading-relaxed border-t border-slate-200 mt-1.5">
+                    This failure occurred inside Supabase Auth / Custom SMTP on the server. Check{' '}
+                    <strong>Supabase Dashboard → Logs → Auth Logs</strong> for the exact SMTP error,
+                    and verify Sender Email, Gmail Username, 16-char App Password (no spaces), and Reset Password email template.
+                  </p>
+                )}
+              </div>
+            )}
+
             <div>
               <label
                 htmlFor="admin-forgot-email"
@@ -878,7 +948,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
 
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={isLoading || forgotCooldownSeconds > 0}
               className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm rounded-lg shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70"
             >
               {isLoading ? (
@@ -886,6 +956,8 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
                   <Loader2 className="w-4 h-4 animate-spin" />
                   <span>Sending Recovery Email...</span>
                 </>
+              ) : forgotCooldownSeconds > 0 ? (
+                <span>Wait {forgotCooldownSeconds}s before resending</span>
               ) : (
                 <>
                   <Mail className="w-4 h-4" />

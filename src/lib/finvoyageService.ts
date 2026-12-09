@@ -2,6 +2,7 @@ import { assertOnline, getSupabase, getSupabaseConfig, isNetworkOnline, normaliz
 import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
 import {
   buildAdminRecoveryRedirectUrl,
+  extractSafeSupabaseAuthErrorDetails,
   getActiveAdminContext,
   hasSupabaseJwtSession,
   normalizePermissions,
@@ -985,7 +986,8 @@ export async function resetSubAdminAccess(
       passwordResetSent = true;
       note = `Permissions reset to baseline and password recovery email dispatched to ${targetEmail}.`;
     } else {
-      note = `Permissions reset to baseline, but password reset email note: ${pwErr.message}`;
+      const details = extractSafeSupabaseAuthErrorDetails(pwErr);
+      note = `Permissions reset to baseline, but password reset email failed (${details.status ? `HTTP ${details.status}, ` : ''}${details.name || 'AuthError'}${details.code ? `, ${details.code}` : ''}): ${details.message}`;
     }
   }
 
