@@ -189,6 +189,9 @@ GRANT EXECUTE ON FUNCTION public.is_finvoyage_admin() TO authenticated;
 -- RLS on admin_users & append-only admin_activity_logs
 ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_activity_logs ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.admin_users FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.admin_users TO authenticated;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.admin_users TO authenticated;
 
 DROP POLICY IF EXISTS "Admins read own or all if super admin" ON public.admin_users;
 DROP POLICY IF EXISTS "Super admin manage all admins" ON public.admin_users;
@@ -199,6 +202,8 @@ CREATE POLICY "Admins read own or all if super admin"
   TO authenticated
   USING (
     public.is_super_admin()
+    OR id = auth.uid()::text
+    OR (user_id IS NOT NULL AND user_id = auth.uid())
     OR lower(identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
   );
 

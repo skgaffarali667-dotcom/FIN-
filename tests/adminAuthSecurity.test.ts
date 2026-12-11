@@ -615,7 +615,11 @@ test('Scenario 12: requestAdminPasswordReset & completeAdminPasswordRecovery enf
     const completeRes = await completeAdminPasswordRecovery(' NewStrong#Pass99 ');
     assert.equal(completeRes.success, true);
     assert.equal(updatedPassword, ' NewStrong#Pass99 ');
-    assert.equal(signOutCalled, true);
+    assert.equal(completeRes.authenticated, false);
+    assert.equal(completeRes.requiresMfaStepUp, true);
+    assert.equal(completeRes.mfaMode, 'enroll');
+    assert.equal(completeRes.email, 'ops@example.com');
+    assert.equal(signOutCalled, false);
   } finally {
     await cleanup();
   }
@@ -1118,6 +1122,337 @@ test('Scenario 17: Every recovery call site (requestAdminPasswordReset & resetSu
     assert.deepEqual(callSiteFiles.sort(), ['lib/authService.ts', 'lib/finvoyageService.ts']);
   } finally {
     assetHook?.deregister?.();
+    await cleanup();
+  }
+});
+
+test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token, MFA step-up, Dashboard transition, and HTTP 429 rate-limit UX', async () => {
+  const superId = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const mfaAdminId = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const regularUserId = 'cccccccc-3333-4333-8333-333333333333';
+  const inactiveAdminId = 'dddddddd-4444-4444-8444-444444444444';
+  const mismatchAuthId = 'eeeeeeee-5555-4555-8555-555555555555';
+  const mismatchRecordUuid = 'ffffffff-6666-4666-8666-666666666666';
+
+  let exposeAdminUsersInOpenApi = false;
+  let adminUsersReturnMode: 'normal' | 'permission_denied' = 'normal';
+  let fundoraUsersQueried = false;
+  let signOutCount = 0;
+  let recoverAttemptsOn429 = 0;
+  let currentMode: 'super_aal2' | 'mfa_aal1' | 'regular' | 'inactive' | 'uuid_mismatch' | 'expired_user' =
+    'super_aal2';
+
+  const superJwt = createFakeJwt({ sub: superId, email: 'super@finvoyage.xyz', aal: 'aal2' });
+  const mfaJwt = createFakeJwt({ sub: mfaAdminId, email: 'mfa@finvoyage.xyz', aal: 'aal1' });
+  const regularJwt = createFakeJwt({ sub: regularUserId, email: 'player@finvoyage.xyz', aal: 'aal1' });
+  const inactiveJwt = createFakeJwt({ sub: inactiveAdminId, email: 'disabled@finvoyage.xyz', aal: 'aal1' });
+  const mismatchJwt = createFakeJwt({ sub: mismatchAuthId, email: 'ops@finvoyage.xyz', aal: 'aal1' });
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('fundora_users')) {
+      fundoraUsersQueried = true;
+    }
+    if (url.includes('/auth/v1/recover')) {
+      recoverAttemptsOn429 += 1;
+      return {
+        status: 429,
+        body: {
+          code: 429,
+          error_code: 'over_email_send_rate_limit',
+          msg: 'For security purposes, you can only request this after 42 seconds.',
+        },
+      };
+    }
+    if (url.includes('/auth/v1/verify')) {
+      return {
+        status: 403,
+        body: {
+          error: 'otp_expired',
+          error_description: 'Email link is invalid or has expired',
+        },
+      };
+    }
+    if (url.includes('/auth/v1/user')) {
+      if (currentMode === 'expired_user') {
+        return {
+          status: 401,
+          body: { error: 'invalid_token', message: 'JWT expired' },
+        };
+      }
+      if ((init?.method || 'GET').toUpperCase() === 'PUT') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        assert.ok(body.password);
+      }
+      const userMap = {
+        super_aal2: { id: superId, email: 'super@finvoyage.xyz', name: 'Super Admin' },
+        mfa_aal1: { id: mfaAdminId, email: 'mfa@finvoyage.xyz', name: 'MFA Admin' },
+        regular: { id: regularUserId, email: 'player@finvoyage.xyz', name: 'Regular Player' },
+        inactive: { id: inactiveAdminId, email: 'disabled@finvoyage.xyz', name: 'Disabled Admin' },
+        uuid_mismatch: { id: mismatchAuthId, email: 'ops@finvoyage.xyz', name: 'Ops Admin' },
+      } as const;
+      const picked = userMap[currentMode];
+      return {
+        status: 200,
+        body: {
+          id: picked.id,
+          email: picked.email,
+          app_metadata: {},
+          user_metadata: { full_name: picked.name },
+          factors:
+            currentMode === 'super_aal2' || currentMode === 'mfa_aal1'
+              ? [{ id: 'factor-totp-1', factor_type: 'totp', status: 'verified' }]
+              : [],
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return {
+        status: 200,
+        body:
+          currentMode === 'super_aal2' || currentMode === 'mfa_aal1'
+            ? [{ id: 'factor-totp-1', factor_type: 'totp', status: 'verified' }]
+            : [],
+      };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: exposeAdminUsersInOpenApi
+            ? {
+                admin_users: {
+                  properties: {
+                    id: {},
+                    user_id: {},
+                    identifier: {},
+                    full_name: {},
+                    role: {},
+                    is_active: {},
+                    permissions: {},
+                  },
+                },
+              }
+            : {},
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      if (adminUsersReturnMode === 'permission_denied') {
+        return {
+          status: 401,
+          body: { code: '42501', message: 'permission denied for table admin_users' },
+        };
+      }
+      if (currentMode === 'super_aal2') {
+        return {
+          status: 200,
+          body: [
+            {
+              id: 'legacy-pk-super',
+              user_id: superId,
+              identifier: 'super@finvoyage.xyz',
+              full_name: 'Super Admin',
+              role: 'super_admin',
+              is_active: true,
+              permissions: { dashboard: true },
+            },
+          ],
+        };
+      }
+      if (currentMode === 'mfa_aal1') {
+        return {
+          status: 200,
+          body: [
+            {
+              id: mfaAdminId,
+              user_id: mfaAdminId,
+              identifier: 'mfa@finvoyage.xyz',
+              full_name: 'MFA Admin',
+              role: 'admin',
+              is_active: true,
+              permissions: { dashboard: true, bookings: true },
+            },
+          ],
+        };
+      }
+      if (currentMode === 'inactive') {
+        return {
+          status: 200,
+          body: [
+            {
+              id: inactiveAdminId,
+              user_id: inactiveAdminId,
+              identifier: 'disabled@finvoyage.xyz',
+              full_name: 'Disabled Admin',
+              role: 'admin',
+              is_active: false,
+              permissions: { dashboard: true },
+            },
+          ],
+        };
+      }
+      if (currentMode === 'uuid_mismatch') {
+        return {
+          status: 200,
+          body: [
+            {
+              id: 'adm-uuid-mismatch',
+              user_id: mismatchRecordUuid,
+              identifier: 'ops@finvoyage.xyz',
+              full_name: 'Ops Admin',
+              role: 'super_admin',
+              is_active: true,
+              permissions: { dashboard: true },
+            },
+          ],
+        };
+      }
+      return { status: 200, body: [] };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      signOutCount += 1;
+      return { status: 204, body: {} };
+    }
+    return { status: 200, body: {} };
+  });
+
+  const originalWindow = (globalThis as any).window;
+  try {
+    const {
+      verifyRecoverySessionAdminAccess,
+      completeAdminPasswordRecovery,
+      requestAdminPasswordReset,
+      extractRecoveryCallbackState,
+      parseRetryAfterSeconds,
+      signOutAdmin,
+    } = await import('../src/lib/authService');
+    const { getSupabase } = await import('../src/lib/supabase');
+    const sb = getSupabase()!;
+
+    // 1. Authorized Super Admin with OpenAPI schema omitting admin_users still succeeds & redirects to Dashboard
+    exposeAdminUsersInOpenApi = false;
+    adminUsersReturnMode = 'normal';
+    currentMode = 'super_aal2';
+    await sb.auth.setSession({ access_token: superJwt, refresh_token: 'super-refresh' });
+    const superCheck = await verifyRecoverySessionAdminAccess();
+    assert.equal(superCheck.valid, true);
+    assert.equal(superCheck.email, 'super@finvoyage.xyz');
+    const superComplete = await completeAdminPasswordRecovery('Strong#SuperPass2026');
+    assert.equal(superComplete.success, true);
+    assert.equal(superComplete.authenticated, true);
+    assert.equal(superComplete.adminContext?.role, 'super_admin');
+    assert.equal(superComplete.adminContext?.aal, 'aal2');
+    assert.equal(fundoraUsersQueried, false, 'Admin recovery must never depend on fundora_users');
+
+    // 2. Authorized MFA-required Admin (aal1 + verified TOTP) preserves session and triggers MFA challenge step-up
+    await signOutAdmin();
+    exposeAdminUsersInOpenApi = true;
+    currentMode = 'mfa_aal1';
+    await sb.auth.setSession({ access_token: mfaJwt, refresh_token: 'mfa-refresh' });
+    const mfaCheck = await verifyRecoverySessionAdminAccess();
+    assert.equal(mfaCheck.valid, true);
+    assert.equal(mfaCheck.requiresMfaStepUp, true);
+    const mfaComplete = await completeAdminPasswordRecovery('Strong#AdminPass2026');
+    assert.equal(mfaComplete.success, true);
+    assert.equal(mfaComplete.authenticated, false);
+    assert.equal(mfaComplete.requiresMfaStepUp, true);
+    assert.equal(mfaComplete.mfaMode, 'challenge');
+
+    // 3. Regular user recovery denial (exposed admin_users returns no matching row -> signed out & rejected)
+    signOutCount = 0;
+    currentMode = 'regular';
+    await sb.auth.setSession({ access_token: regularJwt, refresh_token: 'reg-refresh' });
+    const regDenied = await verifyRecoverySessionAdminAccess();
+    assert.equal(regDenied.valid, false);
+    assert.equal(regDenied.deniedCode, 'not_authorized');
+    assert.match(regDenied.error || '', /not authorized/i);
+    assert.equal(signOutCount, 1);
+    assert.equal(fundoraUsersQueried, false);
+
+    // 4. Unexposed/ungranted admin_users returns distinct permission/config error instead of regular-user claim
+    exposeAdminUsersInOpenApi = false;
+    adminUsersReturnMode = 'permission_denied';
+    await sb.auth.setSession({ access_token: superJwt, refresh_token: 'super-refresh' });
+    const configDenied = await verifyRecoverySessionAdminAccess();
+    assert.equal(configDenied.valid, false);
+    assert.equal(configDenied.deniedCode, 'network_or_config');
+    assert.match(configDenied.error || '', /permission denied for table admin_users/i);
+    assert.doesNotMatch(configDenied.error || '', /Regular FINVOYAGE user/i);
+
+    // 5. Inactive admin denied
+    exposeAdminUsersInOpenApi = true;
+    adminUsersReturnMode = 'normal';
+    currentMode = 'inactive';
+    signOutCount = 0;
+    await sb.auth.setSession({ access_token: inactiveJwt, refresh_token: 'inact-refresh' });
+    const inactiveDenied = await verifyRecoverySessionAdminAccess();
+    assert.equal(inactiveDenied.valid, false);
+    assert.equal(inactiveDenied.deniedCode, 'inactive');
+    assert.match(inactiveDenied.error || '', /inactive|disabled/i);
+    assert.equal(signOutCount, 1);
+
+    // 6. Wrong admin UUID (admin_users.user_id !== auth.users.id) denied & signed out
+    currentMode = 'uuid_mismatch';
+    signOutCount = 0;
+    await sb.auth.setSession({ access_token: mismatchJwt, refresh_token: 'mismatch-refresh' });
+    const uuidDenied = await verifyRecoverySessionAdminAccess();
+    assert.equal(uuidDenied.valid, false);
+    assert.equal(uuidDenied.deniedCode, 'not_authorized');
+    assert.match(uuidDenied.error || '', /UUID does not match/i);
+    assert.equal(signOutCount, 1);
+
+    // 7. Expired recovery token (both hash error and verifyOtp failure)
+    const expiredUrl = extractRecoveryCallbackState(
+      '?admin_recovery=1',
+      '#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired'
+    );
+    assert.equal(expiredUrl.hasRecoveryError, true);
+    assert.match(expiredUrl.errorMessage || '', /expired/i);
+
+    currentMode = 'expired_user';
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1&token_hash=expired_tok&type=recovery',
+        hash: '',
+      },
+    };
+    const expiredOtpRes = await verifyRecoverySessionAdminAccess();
+    assert.equal(expiredOtpRes.valid, false);
+    assert.match(expiredOtpRes.error || '', /expired|invalid/i);
+
+    // 8. HTTP 429 rate-limit response parses retry interval, never auto-resends, never flags SMTP or auth denial
+    assert.equal(parseRetryAfterSeconds('For security purposes, you can only request this after 42 seconds.'), 42);
+    assert.equal(parseRetryAfterSeconds('Please retry in 2 minutes.'), 120);
+    const rateRes = await requestAdminPasswordReset('super@finvoyage.xyz');
+    assert.equal(
+      recoverAttemptsOn429,
+      1,
+      `HTTP 429 must never trigger automatic retries (got ${JSON.stringify(rateRes)})`
+    );
+    assert.equal(rateRes.success, false);
+    assert.equal(rateRes.isRateLimited, true);
+    assert.equal(rateRes.retryAfterSeconds, 42);
+    assert.equal(rateRes.errorDetails?.status, 429);
+    assert.equal(rateRes.errorDetails?.isServerSideSmtpOrAuthError, false);
+    assert.match(rateRes.error || '', /42 seconds/);
+    assert.doesNotMatch(rateRes.error || '', /not authorized/i);
+
+    // 9. Verify AdminAuthView & SQL Migration 09 wiring
+    const authViewSrc = readProjectFile('src/components/admin/AdminAuthView.tsx');
+    assert.match(authViewSrc, /if \(isLoading \|\| forgotInFlightRef\.current \|\| forgotCooldownSeconds > 0\) return;/);
+    assert.match(authViewSrc, /res\.authenticated && res\.adminContext\?\.aal === 'aal2'/);
+    assert.match(authViewSrc, /res\.requiresMfaStepUp && res\.mfaStatus/);
+    assert.match(authViewSrc, /id="admin-forgot-email"[\s\S]*disabled=\{isLoading\}/);
+    assert.match(authViewSrc, /rate limit is active \(not an authorization failure\)/i);
+
+    const mig09Src = readProjectFile('supabase/migrations/20261211_09_admin_recovery_rls_and_uuid_alignment.sql');
+    assert.match(mig09Src, /GRANT SELECT ON TABLE public\.admin_users TO authenticated;/);
+    assert.match(mig09Src, /OR id = auth\.uid\(\)::text/);
+    assert.match(mig09Src, /OR \(user_id IS NOT NULL AND user_id = auth\.uid\(\)\)/);
+  } finally {
+    (globalThis as any).window = originalWindow;
     await cleanup();
   }
 });

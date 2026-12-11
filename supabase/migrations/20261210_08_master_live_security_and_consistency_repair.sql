@@ -131,7 +131,8 @@ AS $$
       SELECT 1
       FROM public.admin_users d
       WHERE (
-        lower(d.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        d.id = auth.uid()::text
+        OR lower(d.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
         OR (d.user_id IS NOT NULL AND d.user_id = auth.uid())
       )
       AND coalesce(d.is_active, true) = false
@@ -142,7 +143,8 @@ AS $$
         SELECT 1
         FROM public.admin_users a
         WHERE (
-          lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+          a.id = auth.uid()::text
+          OR lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
           OR (a.user_id IS NOT NULL AND a.user_id = auth.uid())
         )
         AND lower(a.role) = 'super_admin'
@@ -167,7 +169,8 @@ AS $$
         SELECT 1
         FROM public.admin_users a
         WHERE (
-          lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+          a.id = auth.uid()::text
+          OR lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
           OR (a.user_id IS NOT NULL AND a.user_id = auth.uid())
         )
         AND coalesce(a.is_active, true) = true
@@ -191,7 +194,8 @@ AS $$
         SELECT 1
         FROM public.admin_users a
         WHERE (
-          lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+          a.id = auth.uid()::text
+          OR lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
           OR (a.user_id IS NOT NULL AND a.user_id = auth.uid())
         )
         AND coalesce(a.is_active, true) = true
@@ -221,10 +225,12 @@ GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.has_admin_permission(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_finvoyage_admin() TO authenticated;
 
--- Fix admin_users 0-policies lockout + revoke dangerous privileges
+-- Fix admin_users 0-policies lockout + revoke dangerous privileges + grant SELECT to authenticated
 ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.admin_users FROM PUBLIC, anon;
 REVOKE TRUNCATE, TRIGGER, REFERENCES ON TABLE public.admin_users FROM authenticated;
+GRANT SELECT ON TABLE public.admin_users TO authenticated;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.admin_users TO authenticated;
 
 DO $$
 DECLARE
@@ -239,7 +245,7 @@ BEGIN
 END
 $$;
 
--- AAL1 authenticated admins may read ONLY their own row during MFA verification step;
+-- AAL1 authenticated admins may read ONLY their own row during MFA verification or recovery step;
 -- AAL2 Super Admins may read/manage all rows.
 CREATE POLICY "Admins read own or all if super admin"
   ON public.admin_users
@@ -247,8 +253,9 @@ CREATE POLICY "Admins read own or all if super admin"
   TO authenticated
   USING (
     public.is_super_admin()
-    OR lower(identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+    OR id = auth.uid()::text
     OR (user_id IS NOT NULL AND user_id = auth.uid())
+    OR lower(identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
   );
 
 CREATE POLICY "Super admin manage all admins"

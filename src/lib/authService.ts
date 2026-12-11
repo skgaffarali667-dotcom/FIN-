@@ -300,9 +300,51 @@ export async function requireAuthenticatedAdminAal2(): Promise<{
   return { user, context, mfaStatus };
 }
 
+const VALID_ADMIN_DB_ROLES = new Set([
+  'super_admin',
+  'superadmin',
+  'admin',
+  'sub_admin',
+  'subadmin',
+]);
+
+function selectBestMatchingAdminRow(
+  rows: Record<string, any>[],
+  userId: string,
+  emailLower: string
+): { row: Record<string, any> | null; uuidMismatch: boolean } {
+  if (rows.length === 0) return { row: null, uuidMismatch: false };
+
+  const uidLower = (userId || '').toLowerCase();
+  const exactUuidMatch = rows.find(
+    r =>
+      (r.user_id && String(r.user_id).toLowerCase() === uidLower) ||
+      (r.id && String(r.id).toLowerCase() === uidLower)
+  );
+  if (exactUuidMatch) {
+    return { row: exactUuidMatch, uuidMismatch: false };
+  }
+
+  const emailMatch = rows.find(
+    r =>
+      (r.identifier && String(r.identifier).toLowerCase().trim() === emailLower) ||
+      (r.email && String(r.email).toLowerCase().trim() === emailLower)
+  );
+  if (!emailMatch) {
+    return { row: null, uuidMismatch: false };
+  }
+
+  if (emailMatch.user_id && uidLower && String(emailMatch.user_id).toLowerCase() !== uidLower) {
+    return { row: emailMatch, uuidMismatch: true };
+  }
+
+  return { row: emailMatch, uuidMismatch: false };
+}
+
 /**
  * Verifies if an authenticated Supabase user possesses the Super Admin or Admin role
  * and loads their granular permission map. Never creates an admin account automatically.
+ * Never depends on fundora_users.
  */
 export async function verifyUserAdminRole(user: User): Promise<{
   isAdmin: boolean;
@@ -321,26 +363,30 @@ export async function verifyUserAdminRole(user: User): Promise<{
   const supabase = getSupabase();
   const exposedSchema = await getExposedSchemaForAuth();
   let adminLookupError: string | null = null;
+  let adminTableReachable = false;
 
-  // 1. Authoritative public.admin_users check FIRST (enforces is_active & granular permissions)
-  if (supabase && (!exposedSchema || exposedSchema.has('admin_users'))) {
+  // 1. Authoritative public.admin_users check FIRST (enforces UUID binding, is_active & granular permissions).
+  // Never skip admin_users solely because OpenAPI introspection omitted it (e.g. anon vs authenticated cache).
+  if (supabase) {
     try {
       const adminCols = exposedSchema?.get('admin_users') || [];
       const hasCol = (col: string) =>
-        adminCols.length === 0 ? col !== 'email' && col !== 'user_id' : adminCols.includes(col);
+        adminCols.length === 0 ? col !== 'email' : adminCols.includes(col);
 
-      const selectCols = ['id', 'identifier', 'email', 'full_name', 'role', 'is_active', 'permissions'].filter(
+      const selectCols = ['id', 'user_id', 'identifier', 'email', 'full_name', 'role', 'is_active', 'permissions'].filter(
         c => (adminCols.length === 0 ? c !== 'email' : adminCols.includes(c))
       );
 
       const sanitizedEmail = emailLower.replace(/[,()]/g, '');
+      const sanitizedUid = (user.id || '').replace(/[,()]/g, '');
       const filters: string[] = [];
+      if (sanitizedUid) {
+        if (hasCol('id')) filters.push(`id.eq.${sanitizedUid}`);
+        if (hasCol('user_id')) filters.push(`user_id.eq.${sanitizedUid}`);
+      }
       if (sanitizedEmail) {
         if (hasCol('identifier')) filters.push(`identifier.ilike.${sanitizedEmail}`);
         if (adminCols.includes('email')) filters.push(`email.ilike.${sanitizedEmail}`);
-      }
-      if (user.id && adminCols.includes('user_id')) {
-        filters.push(`user_id.eq.${user.id}`);
       }
 
       if (filters.length > 0 && selectCols.length > 0) {
@@ -348,28 +394,37 @@ export async function verifyUserAdminRole(user: User): Promise<{
           .from('admin_users')
           .select(selectCols.join(', '))
           .or(filters.join(','))
-          .limit(1)
-          .maybeSingle();
+          .limit(5);
 
-        let adminRow: Record<string, any> | null =
-          (primaryRes.data as Record<string, any> | null) || null;
+        let adminRows: Record<string, any>[] = Array.isArray(primaryRes.data)
+          ? (primaryRes.data as Record<string, any>[])
+          : primaryRes.data
+            ? [primaryRes.data as Record<string, any>]
+            : [];
         let adminErr = primaryRes.error;
 
         // Fallback when OpenAPI introspection wasn't exposed and optional columns differ
         if (
           adminErr &&
           adminCols.length === 0 &&
-          /column .* does not exist/i.test(adminErr.message || '') &&
-          sanitizedEmail
+          /column .* does not exist/i.test(adminErr.message || '')
         ) {
-          const retry = await supabase
-            .from('admin_users')
-            .select('id, identifier, full_name, role, is_active, permissions')
-            .ilike('identifier', sanitizedEmail)
-            .limit(1)
-            .maybeSingle();
-          adminRow = (retry.data as Record<string, any> | null) || null;
-          adminErr = retry.error;
+          const fallbackFilters: string[] = [];
+          if (sanitizedUid) fallbackFilters.push(`id.eq.${sanitizedUid}`);
+          if (sanitizedEmail) fallbackFilters.push(`identifier.ilike.${sanitizedEmail}`);
+          if (fallbackFilters.length > 0) {
+            const retry = await supabase
+              .from('admin_users')
+              .select('id, identifier, full_name, role, is_active, permissions')
+              .or(fallbackFilters.join(','))
+              .limit(5);
+            adminRows = Array.isArray(retry.data)
+              ? (retry.data as Record<string, any>[])
+              : retry.data
+                ? [retry.data as Record<string, any>]
+                : [];
+            adminErr = retry.error;
+          }
         }
 
         if (adminErr) {
@@ -382,33 +437,70 @@ export async function verifyUserAdminRole(user: User): Promise<{
           if (!isMissingTable) {
             adminLookupError = msg;
           }
-        } else if (adminRow) {
-          const rowAny = adminRow as Record<string, any>;
-          if (rowAny.is_active === false) {
+        } else {
+          adminTableReachable = true;
+          const { row: adminRow, uuidMismatch } = selectBestMatchingAdminRow(
+            adminRows,
+            user.id,
+            emailLower
+          );
+
+          if (uuidMismatch) {
             return {
               isAdmin: false,
               role: 'admin',
               permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
               isActive: false,
-              fullName: String(rowAny.full_name || displayName),
+              fullName: String(adminRow?.full_name || displayName),
               roleSource: 'public.admin_users',
-              deniedCode: 'inactive',
-              deniedReason: 'This Admin account is inactive or disabled. Contact a Super Admin.',
+              deniedCode: 'not_authorized',
+              deniedReason:
+                'Access Denied: Authenticated Supabase user UUID does not match the authorized Admin record.',
             };
           }
 
-          const rawRole = String(rowAny.role || 'admin').toLowerCase();
-          const role: AdminRole =
-            rawRole === 'super_admin' || rawRole === 'superadmin' ? 'super_admin' : 'admin';
+          if (adminRow) {
+            const rowAny = adminRow as Record<string, any>;
+            if (rowAny.is_active === false) {
+              return {
+                isAdmin: false,
+                role: 'admin',
+                permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+                isActive: false,
+                fullName: String(rowAny.full_name || displayName),
+                roleSource: 'public.admin_users',
+                deniedCode: 'inactive',
+                deniedReason: 'This Admin account is inactive or disabled. Contact a Super Admin.',
+              };
+            }
 
-          return {
-            isAdmin: true,
-            role,
-            permissions: normalizePermissions(rowAny.permissions, role),
-            isActive: true,
-            fullName: String(rowAny.full_name || displayName),
-            roleSource: 'public.admin_users',
-          };
+            const rawRole = String(rowAny.role || '').toLowerCase().trim();
+            if (!VALID_ADMIN_DB_ROLES.has(rawRole)) {
+              return {
+                isAdmin: false,
+                role: 'admin',
+                permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+                isActive: false,
+                fullName: String(rowAny.full_name || displayName),
+                roleSource: 'public.admin_users',
+                deniedCode: 'not_authorized',
+                deniedReason:
+                  'Access Denied: Admin record does not have an authorized admin role.',
+              };
+            }
+
+            const role: AdminRole =
+              rawRole === 'super_admin' || rawRole === 'superadmin' ? 'super_admin' : 'admin';
+
+            return {
+              isAdmin: true,
+              role,
+              permissions: normalizePermissions(rowAny.permissions, role),
+              isActive: true,
+              fullName: String(rowAny.full_name || displayName),
+              roleSource: 'public.admin_users',
+            };
+          }
         }
       }
     } catch (err: unknown) {
@@ -416,7 +508,7 @@ export async function verifyUserAdminRole(user: User): Promise<{
     }
   }
 
-  // 2. Trusted server-set app_metadata super_admin claim (only when not disabled in admin_users)
+  // 2. Trusted server-set app_metadata super_admin claim (only when not disabled or UUID-mismatched in admin_users)
   if (user.app_metadata?.role === 'super_admin') {
     return {
       isAdmin: true,
@@ -479,6 +571,21 @@ export async function verifyUserAdminRole(user: User): Promise<{
       fullName: displayName,
       deniedCode: 'network_or_config',
       deniedReason: `Unable to verify admin authorization in Supabase: ${adminLookupError}`,
+    };
+  }
+
+  // If OpenAPI schema is active and does not even grant SELECT on admin_users to authenticated,
+  // surface that permission issue instead of mislabeling the account as a regular user.
+  if (exposedSchema && !exposedSchema.has('admin_users') && !adminTableReachable) {
+    return {
+      isAdmin: false,
+      role: 'admin',
+      permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+      isActive: false,
+      fullName: displayName,
+      deniedCode: 'network_or_config',
+      deniedReason:
+        'Unable to read public.admin_users for this authenticated session. Verify GRANT SELECT and RLS SELECT policies on public.admin_users in Supabase.',
     };
   }
 
@@ -1735,9 +1842,15 @@ export function extractSafeSupabaseAuthErrorDetails(err: unknown): AdminAuthErro
         ? err.name
         : undefined;
 
+  const codeLower = (code || '').toLowerCase();
+  const isRateLimitError =
+    status === 429 ||
+    codeLower === 'over_email_send_rate_limit' ||
+    /over_email_send_rate_limit|rate limit|too many/i.test(rawMessage);
   const isServerSideSmtpOrAuthError =
-    (typeof status === 'number' && status >= 500) ||
-    /error sending recovery email|unexpected_failure|smtp|mail/i.test(rawMessage);
+    !isRateLimitError &&
+    ((typeof status === 'number' && status >= 500) ||
+      /error sending recovery email|unexpected_failure|smtp|\bmail\b/i.test(rawMessage));
 
   return {
     message: rawMessage,
@@ -1748,11 +1861,32 @@ export function extractSafeSupabaseAuthErrorDetails(err: unknown): AdminAuthErro
   };
 }
 
+export function parseRetryAfterSeconds(message?: string, fallbackSeconds: number = 60): number {
+  const safeFallback = Number.isFinite(fallbackSeconds) && fallbackSeconds > 0 ? Math.ceil(fallbackSeconds) : 60;
+  if (!message) return safeFallback;
+
+  const minMatch = message.match(/(\d+)\s*(?:minute|minutes|min|mins|m)\b/i);
+  if (minMatch) {
+    const mins = Number(minMatch[1]);
+    if (Number.isFinite(mins) && mins > 0) return mins * 60;
+  }
+
+  const secMatch = message.match(/(\d+)\s*(?:second|seconds|sec|secs|s)\b/i);
+  if (secMatch) {
+    const secs = Number(secMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) return secs;
+  }
+
+  return safeFallback;
+}
+
 const inFlightPasswordResets = new Map<
   string,
   Promise<{
     success: boolean;
     error?: string;
+    isRateLimited?: boolean;
+    retryAfterSeconds?: number;
     errorDetails?: AdminAuthErrorDetails;
     diagnostics?: RecoveryRequestDiagnostics;
   }>
@@ -1760,11 +1894,14 @@ const inFlightPasswordResets = new Map<
 
 /**
  * Triggers an official Supabase Auth password reset email for an admin email address.
- * Never retries automatically, coalesces concurrent duplicate submissions, and exposes safe diagnostic metadata on error.
+ * Never retries automatically, coalesces concurrent duplicate submissions, parses HTTP 429 retry intervals,
+ * and exposes safe diagnostic metadata on error.
  */
 export async function requestAdminPasswordReset(identifier: string): Promise<{
   success: boolean;
   error?: string;
+  isRateLimited?: boolean;
+  retryAfterSeconds?: number;
   errorDetails?: AdminAuthErrorDetails;
   diagnostics?: RecoveryRequestDiagnostics;
 }> {
@@ -1785,7 +1922,7 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
     return existingInFlight;
   }
 
-  const promise = (async () => {
+  const promise = Promise.resolve().then(async () => {
     const redirectTo = buildAdminRecoveryRedirectUrl();
     const diagnostics = getSafeRecoveryRequestDiagnostics(redirectTo);
     try {
@@ -1803,10 +1940,18 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
       if (error) {
         const details = extractSafeSupabaseAuthErrorDetails(error);
         const msgLower = details.message.toLowerCase();
-        if (/rate limit|too many|429|for security purposes/i.test(msgLower) || details.status === 429) {
+        const codeLower = (details.code || '').toLowerCase();
+        if (
+          details.status === 429 ||
+          codeLower === 'over_email_send_rate_limit' ||
+          /over_email_send_rate_limit|rate limit|too many|429|for security purposes/i.test(msgLower)
+        ) {
+          const retryAfterSeconds = parseRetryAfterSeconds(details.message, 60);
           return {
             success: false,
-            error: 'Too many recovery requests. Please wait a minute before requesting another reset email.',
+            isRateLimited: true,
+            retryAfterSeconds,
+            error: `Email rate limit reached (HTTP 429${details.code ? ` / ${details.code}` : ''}). Please wait ${retryAfterSeconds} seconds before requesting another reset email.`,
             errorDetails: details,
             diagnostics,
           };
@@ -1838,7 +1983,7 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
     } finally {
       inFlightPasswordResets.delete(cleanEmail);
     }
-  })();
+  });
 
   inFlightPasswordResets.set(cleanEmail, promise);
   return promise;
@@ -1852,6 +1997,7 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
   valid: boolean;
   email?: string;
   userId?: string;
+  deniedCode?: 'not_authorized' | 'inactive' | 'network_or_config';
   requiresMfaStepUp?: boolean;
   mfaStatus?: MfaAssuranceStatus;
   error?: string;
@@ -1869,8 +2015,8 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
     let sessionUser = sessionData?.session?.user;
     let callbackExchangeError: string | null = null;
 
+    // Inspect fresh URL recovery callbacks FIRST so a stale existing session cannot hijack recovery.
     if (
-      !sessionUser &&
       typeof window !== 'undefined' &&
       (window.location?.search || window.location?.hash)
     ) {
@@ -1883,17 +2029,9 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
       const typeParam = (sp.get('type') || hp.get('type') || '').toLowerCase();
       const accessToken = hp.get('access_token');
       const refreshToken = hp.get('refresh_token');
+      const isRecoveryHint = sp.get('admin_recovery') === '1' || typeParam === 'recovery';
 
-      if (code && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) {
-        const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
-        if (exchangeErr) {
-          const msg = exchangeErr.message || 'Recovery code verification failed.';
-          callbackExchangeError = /code verifier|both auth code and code verifier/i.test(msg)
-            ? 'This recovery link must be opened in the same browser where you requested it (PKCE verification failed). Please request a new reset email here.'
-            : msg;
-        }
-        sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
-      } else if (tokenHash && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) {
+      if (tokenHash && isRecoveryHint) {
         const { data: verified, error: verifyErr } = await supabase.auth.verifyOtp({
           token_hash: tokenHash,
           type: 'recovery',
@@ -1902,10 +2040,20 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
           callbackExchangeError = verifyErr.message || 'Recovery token verification failed.';
         }
         sessionUser = verified?.session?.user || verified?.user || undefined;
+      } else if (code && isRecoveryHint && !sessionUser) {
+        const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+        if (exchangeErr) {
+          const msg = exchangeErr.message || 'Recovery code verification failed.';
+          callbackExchangeError = /code verifier|both auth code and code verifier/i.test(msg)
+            ? 'This recovery link must be opened in the same browser where you requested it (PKCE verification failed). Please request a new reset email here.'
+            : msg;
+        }
+        sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
       } else if (
         accessToken &&
         refreshToken &&
-        (sp.get('admin_recovery') === '1' || typeParam === 'recovery')
+        isRecoveryHint &&
+        sessionData?.session?.access_token !== accessToken
       ) {
         const { data: hydrated, error: hydrateErr } = await supabase.auth.setSession({
           access_token: accessToken,
@@ -1915,7 +2063,7 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
           callbackExchangeError = hydrateErr.message || 'Recovery session hydration failed.';
         }
         sessionUser = hydrated?.session?.user || hydrated?.user || undefined;
-      } else if (accessToken && !refreshToken && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) {
+      } else if (accessToken && !refreshToken && isRecoveryHint) {
         callbackExchangeError =
           'Incomplete password recovery token in URL. Please request a new recovery email.';
       }
@@ -1930,11 +2078,29 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
       };
     }
 
-    const roleInfo = await verifyUserAdminRole(sessionUser);
+    // Confirm authoritative user identity & app_metadata with Supabase Auth server when available
+    let verifiedUser = sessionUser;
+    try {
+      const { data: userRes, error: userErr } = await supabase.auth.getUser();
+      if (userErr) {
+        return {
+          valid: false,
+          error: userErr.message || 'Recovery session is invalid or expired. Please request a new reset email.',
+        };
+      }
+      if (userRes?.user) {
+        verifiedUser = userRes.user;
+      }
+    } catch {
+      // Keep sessionUser if getUser threw a transient non-auth error
+    }
+
+    const roleInfo = await verifyUserAdminRole(verifiedUser);
     if (!roleInfo.isAdmin || !roleInfo.isActive) {
       await signOutAdmin();
       return {
         valid: false,
+        deniedCode: roleInfo.deniedCode || 'not_authorized',
         error:
           roleInfo.deniedReason ||
           'Access Denied: Only active authorized Admin accounts may use Admin password recovery.',
@@ -1947,8 +2113,8 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
 
     return {
       valid: true,
-      email: sessionUser.email || '',
-      userId: sessionUser.id,
+      email: verifiedUser.email || '',
+      userId: verifiedUser.id,
       requiresMfaStepUp,
       mfaStatus,
     };
@@ -2004,12 +2170,18 @@ export async function stepUpRecoveryTotp(
 
 /**
  * Completes the official Supabase Auth password recovery flow by updating the authenticated
- * Admin's password via `supabase.auth.updateUser({ password })`, then signs out cleanly
- * so the Admin signs in fresh with the new password + full AAL2 MFA enforcement.
+ * Admin's password via `supabase.auth.updateUser({ password })`, preserves the verified recovery
+ * session, re-validates admin identity + AAL2 MFA assurance, and transitions either directly to
+ * the Admin Dashboard (when AAL2 is already verified) or to the required MFA step-up/enrollment screen.
  */
 export async function completeAdminPasswordRecovery(newPassword: string): Promise<{
   success: boolean;
+  authenticated?: boolean;
+  email?: string;
+  userId?: string;
+  adminContext?: AuthenticatedAdminContext;
   requiresMfaStepUp?: boolean;
+  mfaMode?: 'challenge' | 'enroll';
   mfaStatus?: MfaAssuranceStatus;
   error?: string;
 }> {
@@ -2038,6 +2210,7 @@ export async function completeAdminPasswordRecovery(newPassword: string): Promis
         return {
           success: false,
           requiresMfaStepUp: true,
+          mfaMode: 'challenge',
           mfaStatus: check.mfaStatus,
           error: 'Please enter your 6-digit Authenticator code to authorize changing your password.',
         };
@@ -2051,9 +2224,38 @@ export async function completeAdminPasswordRecovery(newPassword: string): Promis
       return { success: false, error: msg };
     }
 
-    // Sign out recovery session so admin signs in cleanly with new password + full MFA gate
+    // Preserve authenticated session and enforce strict Admin RBAC + AAL2 MFA check
+    const postUpdateSession = await validateCurrentAdminSession();
+    if (postUpdateSession.success && postUpdateSession.adminContext?.aal === 'aal2') {
+      return {
+        success: true,
+        authenticated: true,
+        email: postUpdateSession.user?.email || check.email || '',
+        userId: postUpdateSession.user?.id || check.userId,
+        adminContext: postUpdateSession.adminContext,
+        mfaStatus: postUpdateSession.mfaStatus,
+      };
+    }
+
+    if (postUpdateSession.mfaRequired && postUpdateSession.mfaStatus) {
+      return {
+        success: true,
+        authenticated: false,
+        requiresMfaStepUp: true,
+        mfaMode: postUpdateSession.mfaMode || 'challenge',
+        email: postUpdateSession.user?.email || check.email || '',
+        userId: postUpdateSession.user?.id || check.userId,
+        mfaStatus: postUpdateSession.mfaStatus,
+      };
+    }
+
     await signOutAdmin();
-    return { success: true };
+    return {
+      success: false,
+      error:
+        postUpdateSession.error ||
+        'Access Denied: Admin authorization or session could not be verified after password update.',
+    };
   } catch (err: unknown) {
     return {
       success: false,

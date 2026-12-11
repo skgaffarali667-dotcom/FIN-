@@ -93,6 +93,9 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   const [recoveryEmail, setRecoveryEmail] = useState('');
   const [recoverySessionValid, setRecoverySessionValid] = useState(false);
   const [recoverySessionChecking, setRecoverySessionChecking] = useState(false);
+  const [recoverySessionDeniedCode, setRecoverySessionDeniedCode] = useState<
+    'not_authorized' | 'inactive' | 'network_or_config' | null
+  >(null);
   const [recoveryMfaRequired, setRecoveryMfaRequired] = useState(false);
   const [recoveryMfaStatus, setRecoveryMfaStatus] = useState<MfaAssuranceStatus | null>(null);
   const [recoveryOtpCode, setRecoveryOtpCode] = useState('');
@@ -159,6 +162,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
 
     let cancelled = false;
     setRecoverySessionChecking(true);
+    setRecoverySessionDeniedCode(null);
     setErrorMessage(null);
     void verifyRecoverySessionAdminAccess().then(res => {
       if (cancelled) return;
@@ -168,6 +172,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
       }
       if (!res.valid) {
         setRecoverySessionValid(false);
+        setRecoverySessionDeniedCode(res.deniedCode || null);
         setErrorMessage(
           res.error ||
             'Invalid or expired password recovery session. Please request a new reset email.'
@@ -175,6 +180,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
         return;
       }
       setRecoverySessionValid(true);
+      setRecoverySessionDeniedCode(null);
       setRecoveryEmail(res.email || '');
       setRecoveryMfaStatus(res.mfaStatus || null);
       setRecoveryMfaRequired(Boolean(res.requiresMfaStepUp));
@@ -327,7 +333,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
 
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (forgotInFlightRef.current || forgotCooldownSeconds > 0) return;
+    if (isLoading || forgotInFlightRef.current || forgotCooldownSeconds > 0) return;
     forgotInFlightRef.current = true;
     setIsLoading(true);
     setErrorMessage(null);
@@ -343,11 +349,16 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
       if (!res.success) {
         setErrorMessage(res.error || 'Unable to send password recovery email.');
         setForgotErrorDetails(res.errorDetails || null);
-        if (
-          res.errorDetails?.status === 429 ||
-          /rate limit|too many|429/i.test(res.error || '')
-        ) {
-          setForgotCooldownSeconds(60);
+        const isRateLimited = Boolean(
+          res.isRateLimited ||
+            res.errorDetails?.status === 429 ||
+            (res.errorDetails?.code || '').toLowerCase() === 'over_email_send_rate_limit' ||
+            /over_email_send_rate_limit|rate limit|too many|429/i.test(res.error || '')
+        );
+        if (isRateLimited) {
+          setForgotCooldownSeconds(
+            res.retryAfterSeconds && res.retryAfterSeconds > 0 ? res.retryAfterSeconds : 60
+          );
         }
         return;
       }
@@ -419,16 +430,47 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
         return;
       }
 
-      const recoveredEmail = recoveryEmail;
+      const recoveredEmail = res.email || recoveryEmail;
       setNewRecoveryPassword('');
       setConfirmRecoveryPassword('');
       setShowRecoveryPassword(false);
       setRecoveryOtpCode('');
       setRecoveryMfaRequired(false);
       setRecoverySessionValid(false);
+      setRecoverySessionDeniedCode(null);
       setRecoveryEmail('');
       setPassword('');
       setShowPassword(false);
+
+      if (res.authenticated && res.adminContext?.aal === 'aal2') {
+        await finalizeAdminEntry(recoveredEmail, res.adminContext, false);
+        return;
+      }
+
+      if (res.requiresMfaStepUp && res.mfaStatus) {
+        onClearPasswordRecovery?.();
+        setPendingEmail(recoveredEmail);
+        setPendingUserId(res.userId || '');
+        setMfaStatus(res.mfaStatus);
+        setSelectedFactorId(res.mfaStatus.verifiedTotpFactors[0]?.id || '');
+        setUseRecoveryMode(false);
+        setOtpCode('');
+        setRecoverySuccessBanner(
+          'Your Admin password has been updated securely. Complete Authenticator 2FA verification to enter the Admin Dashboard.'
+        );
+        if (res.mfaMode === 'enroll') {
+          setStep('enroll');
+          void beginTotpEnrollment();
+        } else {
+          setStep('challenge');
+          if (res.userId) {
+            const rate = getOtpRateLimitState(res.userId);
+            setCooldownSeconds(rate.remainingSeconds);
+          }
+        }
+        return;
+      }
+
       if (recoveredEmail) {
         setIdentifier(recoveredEmail);
       }
@@ -777,12 +819,13 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
           </p>
         </div>
 
-        {recoverySuccessBanner && step === 'credentials' && (
-          <div className="mb-5 p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2.5 text-xs text-emerald-900">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-            <div className="leading-relaxed font-medium">{recoverySuccessBanner}</div>
-          </div>
-        )}
+        {recoverySuccessBanner &&
+          (step === 'credentials' || step === 'challenge' || step === 'enroll') && (
+            <div className="mb-5 p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2.5 text-xs text-emerald-900">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="leading-relaxed font-medium">{recoverySuccessBanner}</div>
+            </div>
+          )}
 
         {errorMessage && (
           <div className="mb-5 p-3.5 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2.5 text-xs text-red-800">
@@ -948,6 +991,16 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
                     and verify Sender Email, Gmail Username, 16-char App Password (no spaces), and Reset Password email template.
                   </p>
                 )}
+                {(forgotErrorDetails.status === 429 ||
+                  forgotErrorDetails.code === 'over_email_send_rate_limit' ||
+                  forgotCooldownSeconds > 0) && (
+                  <p className="pt-1 text-[11px] text-amber-800 leading-relaxed border-t border-slate-200 mt-1.5">
+                    Supabase Auth rate limit is active (not an authorization failure).
+                    {forgotCooldownSeconds > 0
+                      ? ` Wait ${forgotCooldownSeconds}s before sending another recovery email.`
+                      : ' Wait for the cooldown timer to finish before requesting another recovery email.'}
+                  </p>
+                )}
               </div>
             )}
 
@@ -965,11 +1018,12 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
                   name="forgotEmail"
                   type="email"
                   required
+                  disabled={isLoading}
                   autoComplete="email"
                   value={forgotEmail}
                   onChange={e => setForgotEmail(e.target.value)}
                   placeholder="authorized-admin@domain.com"
-                  className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white"
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white disabled:opacity-60"
                 />
               </div>
             </div>
@@ -1006,11 +1060,19 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
               </div>
             ) : !recoverySessionValid ? (
               <div className="space-y-3">
+                {recoverySessionDeniedCode === 'network_or_config' && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 leading-relaxed">
+                    Database verification could not read <code className="font-mono">public.admin_users</code>{' '}
+                    for this session. Apply the latest Supabase SQL migration to grant{' '}
+                    <code className="font-mono">SELECT</code> &amp; RLS read access for authenticated admins, then retry.
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setErrorMessage(null);
                     setForgotSuccessMessage(null);
+                    setRecoverySessionDeniedCode(null);
                     onClearPasswordRecovery?.();
                     setStep('forgot_password');
                   }}
@@ -1141,7 +1203,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
                   ) : (
                     <>
                       <ShieldCheck className="w-4 h-4" />
-                      <span>Update Password &amp; Continue to Login</span>
+                      <span>Update Password &amp; Continue to Admin Panel</span>
                     </>
                   )}
                 </button>
