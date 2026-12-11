@@ -1609,8 +1609,9 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
   const executableSql = mig12Src.replace(/--.*$/gm, '');
 
   // 1. Live schema compatibility: zero ADD/DROP/RENAME COLUMN, zero user_id column assumptions, zero destructive data ops
+  const sqlOutsideStrings = executableSql.replace(/'(?:''|[^'])*'/g, "''");
   assert.doesNotMatch(executableSql, /\bALTER\s+TABLE\b[\s\S]*?\b(?:ADD|DROP|RENAME)\s+COLUMN\b/i);
-  assert.doesNotMatch(executableSql, /\buser_id\b/i);
+  assert.doesNotMatch(sqlOutsideStrings, /\buser_id\b/i);
   assert.doesNotMatch(executableSql, /\bDROP\s+TABLE\b/i);
   assert.doesNotMatch(executableSql, /\bTRUNCATE\s+/i);
   assert.doesNotMatch(executableSql, /\bDELETE\s+FROM\s+public\./i);
@@ -1656,9 +1657,23 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
   assert.doesNotMatch(executableSql, /app_metadata/i);
   assert.doesNotMatch(executableSql, /CREATE\s+POLICY[\s\S]*?\bFOR\s+(?:ALL|INSERT)\b/i);
   assert.match(executableSql, /Super admin delete admins[\s\S]*?lower\(trim\(id\)\)\s*<>\s*lower\(trim\(auth\.uid\(\)::text\)\)/i);
+  assert.match(executableSql, /Super admin update admins[\s\S]*?a2163b72-9f0a-4352-9472-b574858e500e/i);
+  assert.match(executableSql, /jsonb_typeof\(a\.permissions -> perm_key\) = 'boolean'/i);
+  assert.match(executableSql, /PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES: Trigger\(s\) on public\.admin_users/i);
+  assert.match(executableSql, /SECURITY ASSERTION FAILED: Helper function\(s\) still reference nonexistent user_id/i);
+  assert.match(executableSql, /SECURITY ASSERTION FAILED: RLS policy\(ies\) on public\.admin_users still reference nonexistent user_id/i);
   assert.match(executableSql, /SECURITY ASSERTION FAILED: PUBLIC or anon still holds column-level grants/);
   assert.match(executableSql, /SECURITY ASSERTION FAILED: password_has column privilege still exposed/);
   assert.match(executableSql, /SECURITY ASSERTION FAILED: authenticated holds unexpected column privilege/);
+
+  const sqlScriptsSrc = readProjectFile('src/lib/sqlScripts.ts');
+  const adminHelperBlock = sqlScriptsSrc.slice(
+    sqlScriptsSrc.indexOf('export const FINVOYAGE_ADMIN_HELPER_SQL'),
+    sqlScriptsSrc.indexOf('export const FINVOYAGE_RLS_POLICIES_SCRIPT')
+  );
+  assert.doesNotMatch(adminHelperBlock, /\buser_id\b/i, 'FINVOYAGE_ADMIN_HELPER_SQL must not reference nonexistent admin_users.user_id');
+  assert.doesNotMatch(adminHelperBlock, /\bpassword_hash\b/i, 'FINVOYAGE_ADMIN_HELPER_SQL must reference live password_has column on admin_users');
+  assert.match(adminHelperBlock, /lower\(trim\(id\)\)\s*=\s*lower\(trim\(auth\.uid\(\)::text\)\)/i);
 
   // 5. Edge Functions reconciled with live schema (no user_id, password_has insert & redaction, no app_metadata bypass)
   const createFnSrc = readProjectFile('supabase/functions/create-admin-user/index.ts');
@@ -2131,7 +2146,14 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
       if (row.id !== targetId) continue;
       if (!isSuperAdminSql(ctx)) continue;
       const nextRole = String(patch.role ?? row.role).toLowerCase().trim();
+      const nextActive = patch.is_active !== undefined ? Boolean(patch.is_active) : row.is_active;
       if (nextRole !== 'super_admin' && nextRole !== 'admin') continue;
+      const isSelfOrVerifiedSuper =
+        row.id.toLowerCase().trim() === (ctx.uid || '').toLowerCase().trim() ||
+        row.id === superAdminId;
+      if (isSelfOrVerifiedSuper && (nextRole !== 'super_admin' || !nextActive)) {
+        continue;
+      }
       Object.assign(row, patch);
       updated += 1;
     }
@@ -2190,12 +2212,396 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
   const aal2Rows = execSelect(superAal2Ctx, ['id', 'identifier', 'role']);
   assert.equal(aal2Rows.length, 3);
 
-  // 6. Super Admin AAL2 can update sub-admin, CANNOT delete self or another super_admin
+  // 6. Super Admin AAL2 can update sub-admin, CANNOT delete or deactivate/demote self or Verified Super Admin
   assert.equal(execUpdate(superAal2Ctx, subAdminId, { full_name: 'Updated Ops Admin' }), 1);
+  assert.equal(execUpdate(superAal2Ctx, superAdminId, { is_active: false }), 0);
+  assert.equal(execUpdate(superAal2Ctx, superAdminId, { role: 'admin' }), 0);
   assert.equal(execDelete(superAal2Ctx, superAdminId), 0);
   assert.ok(adminRows.some(r => r.id === superAdminId && r.identifier === 'skimraiali786@gmail.com' && r.role === 'super_admin' && r.is_active));
   assert.equal(adminRows.length, 3, 'All existing admin rows preserved');
 });
+
+test('Scenario 23: Complete Super Admin recovery flow (PKCE over stale session, single-use token_hash, stale localStorage guard, error classification, and post-reset MFA challenge/enroll)', async () => {
+  const verifiedSuperId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const superEmail = 'skimraiali786@gmail.com';
+  const regularId = 'cccccccc-3333-4333-8333-333333333333';
+  const wrongAdminId = 'dddddddd-4444-4444-8444-444444444444';
+
+  const superRecoveryJwt = createFakeJwt({
+    sub: verifiedSuperId,
+    email: superEmail,
+    aal: 'aal1',
+    amr: [{ method: 'recovery', timestamp: Math.floor(Date.now() / 1000) }],
+  });
+  const superAal2Jwt = createFakeJwt({
+    sub: verifiedSuperId,
+    email: superEmail,
+    aal: 'aal2',
+    amr: [
+      { method: 'recovery', timestamp: Math.floor(Date.now() / 1000) },
+      { method: 'totp', timestamp: Math.floor(Date.now() / 1000) },
+    ],
+  });
+  const regularRecoveryJwt = createFakeJwt({
+    sub: regularId,
+    email: 'player@finvoyage.xyz',
+    aal: 'aal1',
+    amr: [{ method: 'recovery', timestamp: Math.floor(Date.now() / 1000) }],
+  });
+  const wrongUuidJwt = createFakeJwt({
+    sub: wrongAdminId,
+    email: superEmail,
+    aal: 'aal1',
+    amr: [{ method: 'recovery', timestamp: Math.floor(Date.now() / 1000) }],
+  });
+
+  type ScenarioMode =
+    | 'super_enrolled'
+    | 'super_first_time_enroll'
+    | 'regular'
+    | 'wrong_uuid'
+    | 'expired_jwt'
+    | 'rls_permission_denied'
+    | 'missing_table_42p01'
+    | 'incomplete_col_grants'
+    | 'getuser_network_throw';
+
+  let mode: ScenarioMode = 'super_enrolled';
+  let pkceCalls = 0;
+  let verifyOtpCalls = 0;
+  let signOutCalls = 0;
+  let isAal2Promoted = false;
+  let passwordUpdatedTo = '';
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    const method = (init?.method || 'GET').toUpperCase();
+
+    if (url.includes('/auth/v1/token') && url.includes('grant_type=pkce')) {
+      pkceCalls += 1;
+      return {
+        status: 200,
+        body: {
+          access_token: superRecoveryJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'pkce-super-refresh',
+          user: {
+            id: verifiedSuperId,
+            email: superEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Verified Super Admin' },
+            factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+
+    if (url.includes('/auth/v1/verify')) {
+      verifyOtpCalls += 1;
+      if (verifyOtpCalls > 1) {
+        return {
+          status: 403,
+          body: { error: 'otp_expired', error_description: 'Token already consumed' },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          access_token: superRecoveryJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'otp-super-refresh',
+          user: {
+            id: verifiedSuperId,
+            email: superEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Verified Super Admin' },
+            factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+
+    if (url.includes('/auth/v1/factors/totp-super-1/challenge')) {
+      return { status: 200, body: { id: 'chal-1', type: 'totp', expires_at: 9999999999 } };
+    }
+    if (url.includes('/auth/v1/factors/totp-enroll-1/challenge')) {
+      return { status: 200, body: { id: 'chal-enroll-1', type: 'totp', expires_at: 9999999999 } };
+    }
+    if (url.includes('/auth/v1/factors/') && url.includes('/verify')) {
+      isAal2Promoted = true;
+      return {
+        status: 200,
+        body: {
+          access_token: superAal2Jwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'aal2-super-refresh',
+          user: {
+            id: verifiedSuperId,
+            email: superEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Verified Super Admin' },
+          },
+        },
+      };
+    }
+    if (url.endsWith('/auth/v1/factors') && method === 'POST') {
+      return {
+        status: 200,
+        body: {
+          id: 'totp-enroll-1',
+          type: 'totp',
+          friendly_name: 'FINVOYAGE Authenticator',
+          totp: {
+            qr_code: 'data:image/svg+xml;utf8,<svg></svg>',
+            secret: 'JBSWY3DPEHPK3PXP',
+            uri: 'otpauth://totp/FINVOYAGE:skimraiali786@gmail.com?secret=JBSWY3DPEHPK3PXP',
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return {
+        status: 200,
+        body:
+          mode === 'super_first_time_enroll'
+            ? isAal2Promoted
+              ? [{ id: 'totp-enroll-1', factor_type: 'totp', status: 'verified', friendly_name: 'FINVOYAGE Authenticator' }]
+              : []
+            : [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified', friendly_name: 'Primary Authenticator' }],
+      };
+    }
+
+    if (url.includes('/auth/v1/user')) {
+      if (mode === 'getuser_network_throw') {
+        throw new TypeError('Failed to fetch');
+      }
+      if (mode === 'expired_jwt') {
+        return { status: 401, body: { error: 'invalid_token', message: 'JWT expired' } };
+      }
+      if (method === 'PUT') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        passwordUpdatedTo = body.password || '';
+      }
+      const id =
+        mode === 'regular'
+          ? regularId
+          : mode === 'wrong_uuid'
+            ? wrongAdminId
+            : verifiedSuperId;
+      const email = mode === 'regular' ? 'player@finvoyage.xyz' : superEmail;
+      return {
+        status: 200,
+        body: {
+          id,
+          email,
+          email_confirmed_at: '2026-01-01T00:00:00Z',
+          app_metadata: {},
+          user_metadata: { full_name: mode === 'regular' ? 'Regular User' : 'Verified Super Admin' },
+          factors:
+            mode === 'super_enrolled'
+              ? [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }]
+              : [],
+        },
+      };
+    }
+
+    if (url.includes('/auth/v1/logout')) {
+      signOutCalls += 1;
+      isAal2Promoted = false;
+      return { status: 204, body: {} };
+    }
+
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties:
+                mode === 'incomplete_col_grants'
+                  ? { id: {}, identifier: {} }
+                  : { id: {}, identifier: {}, full_name: {}, role: {}, is_active: {}, permissions: {} },
+            },
+          },
+        },
+      };
+    }
+
+    if (url.includes('/rest/v1/admin_users')) {
+      if (mode === 'rls_permission_denied') {
+        return { status: 403, body: { code: '42501', message: 'permission denied for table admin_users' } };
+      }
+      if (mode === 'missing_table_42p01') {
+        return { status: 404, body: { code: '42P01', message: 'relation "public.admin_users" does not exist' } };
+      }
+      if (mode === 'regular') {
+        return { status: 200, body: [] };
+      }
+      return {
+        status: 200,
+        body: [
+          {
+            id: verifiedSuperId,
+            identifier: superEmail,
+            full_name: 'Verified Super Admin',
+            role: 'super_admin',
+            is_active: true,
+            permissions: { dashboard: true },
+          },
+        ],
+      };
+    }
+
+    return { status: 200, body: {} };
+  });
+
+  const originalWindow = (globalThis as any).window;
+  try {
+    const {
+      verifyRecoverySessionAdminAccess,
+      completeAdminPasswordRecovery,
+      verifyTotpAndCompleteAdminLogin,
+      startTotpMfaEnrollment,
+      isRecoveryJwtSession,
+      signOutAdmin,
+    } = await import('../src/lib/authService');
+    const { getSupabase } = await import('../src/lib/supabase');
+    const sb = getSupabase()!;
+
+    assert.equal(isRecoveryJwtSession(superRecoveryJwt), true);
+    assert.equal(isRecoveryJwtSession('not-a-jwt'), false);
+
+    // 1. Valid Super Admin PKCE callback MUST exchange fresh ?code= even when a stale regular user session exists!
+    mode = 'super_enrolled';
+    await sb.auth.setSession({ access_token: regularRecoveryJwt, refresh_token: 'stale-reg-refresh' });
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1&code=pkce-super-1',
+        hash: '',
+      },
+    };
+    const pkceSuperRes = await verifyRecoverySessionAdminAccess();
+    assert.equal(pkceCalls, 1, 'PKCE recovery code must be exchanged even if stale session exists');
+    assert.equal(pkceSuperRes.valid, true);
+    assert.equal(pkceSuperRes.userId, verifiedSuperId);
+    assert.equal(pkceSuperRes.email, superEmail);
+    assert.equal(pkceSuperRes.requiresMfaStepUp, true);
+
+    // 2. Single-use token_hash + expired 12h localStorage marker: verify -> update password -> MFA challenge -> AAL2 Dashboard
+    await signOutAdmin();
+    localStorage.setItem(
+      'finvoyage_admin_session',
+      JSON.stringify({
+        email: superEmail,
+        id: verifiedSuperId,
+        expiresAt: Date.now() - 60_000, // expired 12h marker from an older login
+        adminContext: { email: superEmail, aal: 'aal2' },
+      })
+    );
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1&token_hash=single-use-hash-99&type=recovery',
+        hash: '',
+      },
+    };
+    const otpVerify = await verifyRecoverySessionAdminAccess();
+    assert.equal(otpVerify.valid, true);
+    assert.equal(verifyOtpCalls, 1);
+
+    // Calling completeAdminPasswordRecovery re-verifies without re-consuming single-use token_hash and survives stale localStorage expiry
+    const pwUpdateRes = await completeAdminPasswordRecovery('NewSuper#Pass2026');
+    assert.equal(verifyOtpCalls, 1, 'Single-use token_hash must not be re-submitted');
+    assert.equal(passwordUpdatedTo, 'NewSuper#Pass2026');
+    assert.equal(pwUpdateRes.success, true);
+    assert.equal(pwUpdateRes.authenticated, false);
+    assert.equal(pwUpdateRes.requiresMfaStepUp, true);
+    assert.equal(pwUpdateRes.mfaMode, 'challenge');
+
+    const mfaChallengeDone = await verifyTotpAndCompleteAdminLogin('totp-super-1', '123456');
+    assert.equal(mfaChallengeDone.success, true);
+    assert.equal(mfaChallengeDone.adminContext?.aal, 'aal2');
+    assert.equal(mfaChallengeDone.adminContext?.userId, verifiedSuperId);
+    assert.equal(mfaChallengeDone.adminContext?.role, 'super_admin');
+
+    // 3. First-time Super Admin without TOTP enrolled: password update -> MFA enroll -> AAL2 Dashboard
+    await signOutAdmin();
+    mode = 'super_first_time_enroll';
+    isAal2Promoted = false;
+    (globalThis as any).window = undefined;
+    await sb.auth.setSession({ access_token: superRecoveryJwt, refresh_token: 'super-enroll-refresh' });
+    const firstEnrollUpdate = await completeAdminPasswordRecovery('FirstEnroll#2026');
+    assert.equal(firstEnrollUpdate.success, true);
+    assert.equal(firstEnrollUpdate.requiresMfaStepUp, true);
+    assert.equal(firstEnrollUpdate.mfaMode, 'enroll');
+
+    const enrollStart = await startTotpMfaEnrollment('FINVOYAGE Authenticator');
+    assert.equal(enrollStart.success, true);
+    assert.equal(enrollStart.factorId, 'totp-enroll-1');
+    const enrollComplete = await verifyTotpAndCompleteAdminLogin(enrollStart.factorId!, '654321');
+    assert.equal(enrollComplete.success, true);
+    assert.equal(enrollComplete.adminContext?.aal, 'aal2');
+
+    // 4. Wrong UUID (email matches skimraiali786@gmail.com, Auth UUID does NOT match admin_users.id) -> denied
+    await signOutAdmin();
+    mode = 'wrong_uuid';
+    signOutCalls = 0;
+    await sb.auth.setSession({ access_token: wrongUuidJwt, refresh_token: 'wrong-uuid-refresh' });
+    const wrongUuidRes = await verifyRecoverySessionAdminAccess();
+    assert.equal(wrongUuidRes.valid, false);
+    assert.equal(wrongUuidRes.deniedCode, 'not_authorized');
+    assert.match(wrongUuidRes.error || '', /UUID does not match/i);
+    assert.equal(signOutCalls, 1);
+
+    // 5. Regular user recovery session -> denied
+    mode = 'regular';
+    signOutCalls = 0;
+    await sb.auth.setSession({ access_token: regularRecoveryJwt, refresh_token: 'reg-refresh' });
+    const regularDenied = await verifyRecoverySessionAdminAccess();
+    assert.equal(regularDenied.valid, false);
+    assert.equal(regularDenied.deniedCode, 'not_authorized');
+    assert.match(regularDenied.error || '', /Regular FINVOYAGE user/i);
+    assert.equal(signOutCalls, 1);
+
+    // 6. Expired recovery session -> denied cleanly without mislabeling as regular user
+    mode = 'expired_jwt';
+    await sb.auth.setSession({ access_token: superRecoveryJwt, refresh_token: 'expired-refresh' });
+    const expiredRes = await verifyRecoverySessionAdminAccess();
+    assert.equal(expiredRes.valid, false);
+    assert.match(expiredRes.error || '', /expired|invalid/i);
+    assert.doesNotMatch(expiredRes.error || '', /Regular FINVOYAGE user/i);
+
+    // 7. RLS permission denied, missing table (42P01), incomplete column grants, and network failure:
+    //    must NEVER say "Regular FINVOYAGE user" and must NOT destroy the recovery session
+    for (const errMode of [
+      'rls_permission_denied',
+      'missing_table_42p01',
+      'incomplete_col_grants',
+      'getuser_network_throw',
+    ] as const) {
+      mode = errMode;
+      signOutCalls = 0;
+      await sb.auth.setSession({ access_token: superRecoveryJwt, refresh_token: 'super-refresh' });
+      const errRes = await verifyRecoverySessionAdminAccess();
+      assert.equal(errRes.valid, false, `${errMode} must fail closed`);
+      assert.equal(errRes.deniedCode, 'network_or_config', `${errMode} must report network_or_config`);
+      assert.doesNotMatch(errRes.error || '', /Regular FINVOYAGE user/i, `${errMode} must never blame regular user`);
+      assert.equal(signOutCalls, 0, `${errMode} must preserve recovery session for retry`);
+    }
+  } finally {
+    (globalThis as any).window = originalWindow;
+    await cleanup();
+  }
+});
+
 
 
 

@@ -323,6 +323,9 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     setRecoveryOtpCode('');
     setRecoveryMfaRequired(false);
     setRecoverySessionValid(false);
+    setRecoverySessionDeniedCode(null);
+    setRecoveryEmail('');
+    setRecoveryMfaStatus(null);
     if (step === 'reset_password') {
       await signOutAdmin();
       onClearPasswordRecovery?.();

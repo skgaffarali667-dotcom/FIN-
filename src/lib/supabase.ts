@@ -182,9 +182,28 @@ export function clearSupabaseConfig(): void {
 }
 
 let activeClient: SupabaseClient | null = null;
+let passwordRecoveryEventObserved = false;
+let clientAuthSubscription: { unsubscribe: () => void } | null = null;
+
+export function wasPasswordRecoveryEventObserved(): boolean {
+  return passwordRecoveryEventObserved;
+}
+
+export function clearPasswordRecoveryObserved(): void {
+  passwordRecoveryEventObserved = false;
+}
 
 export function initSupabaseClient(): SupabaseClient | null {
   const config = getSupabaseConfig();
+
+  if (clientAuthSubscription) {
+    try {
+      clientAuthSubscription.unsubscribe();
+    } catch {
+      // ignore unsubscribe errors on re-init
+    }
+    clientAuthSubscription = null;
+  }
 
   if (!config.url || !config.anonKey) {
     activeClient = null;
@@ -202,6 +221,14 @@ export function initSupabaseClient(): SupabaseClient | null {
         },
       },
     });
+    const { data: listener } = activeClient.auth.onAuthStateChange(event => {
+      if (event === 'PASSWORD_RECOVERY') {
+        passwordRecoveryEventObserved = true;
+      } else if (event === 'SIGNED_OUT') {
+        passwordRecoveryEventObserved = false;
+      }
+    });
+    clientAuthSubscription = listener?.subscription || null;
     return activeClient;
   } catch (err) {
     console.error('Failed to initialize Supabase client:', err);

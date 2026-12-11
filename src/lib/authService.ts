@@ -2,6 +2,7 @@ import { AuthMFAVerifyResponse, User } from '@supabase/supabase-js';
 import {
   CANONICAL_PROJECT_REF,
   CANONICAL_SUPABASE_URL,
+  clearPasswordRecoveryObserved,
   extractSupabaseProjectRef,
   getSupabase,
   getSupabaseConfig,
@@ -412,6 +413,25 @@ export async function verifyUserAdminRole(user: User): Promise<{
   try {
     const adminCols = exposedSchema?.get('admin_users') || [];
     const safeLiveCols = ['id', 'identifier', 'full_name', 'role', 'is_active', 'permissions'];
+    const requiredSecurityCols = ['id', 'identifier', 'role', 'is_active'];
+
+    if (
+      exposedSchema?.has('admin_users') &&
+      adminCols.length > 0 &&
+      !requiredSecurityCols.every(col => adminCols.includes(col))
+    ) {
+      return {
+        isAdmin: false,
+        role: 'admin',
+        permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+        isActive: false,
+        fullName: displayName,
+        deniedCode: 'network_or_config',
+        deniedReason:
+          'public.admin_users SELECT column grants are incomplete for this authenticated session. Apply the latest Supabase SQL migration and retry.',
+      };
+    }
+
     const selectCols =
       adminCols.length > 0
         ? safeLiveCols.filter(c => adminCols.includes(c))
@@ -442,15 +462,8 @@ export async function verifyUserAdminRole(user: User): Promise<{
       const adminErr = primaryRes.error;
 
       if (adminErr) {
-        const code = (adminErr as { code?: string }).code || '';
         const msg = adminErr.message || 'Database error';
-        const isMissingTable =
-          code === '42P01' ||
-          code === 'PGRST205' ||
-          /does not exist|schema cache/i.test(msg);
-        if (!isMissingTable) {
-          adminLookupError = msg;
-        }
+        adminLookupError = msg;
       } else {
         adminTableReachable = true;
         const { row: adminRow, identityMismatch } = selectBestMatchingAdminRow(
@@ -1556,6 +1569,8 @@ export async function validateCurrentAdminSession(): Promise<AdminAuthResult> {
  */
 export async function signOutAdmin(): Promise<void> {
   lastInteractiveReauthAt = 0;
+  handledRecoveryExchangeKeys.clear();
+  clearPasswordRecoveryObserved();
   clearLocalAdminSessionState();
 
   const supabase = getSupabase();
@@ -1947,6 +1962,43 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
   return promise;
 }
 
+const handledRecoveryExchangeKeys = new Set<string>();
+
+function isNetworkFailureMessage(msg?: string): boolean {
+  if (!isNetworkOnline()) return true;
+  if (!msg) return false;
+  return /failed to fetch|network|err_internet|err_name_not_resolved|load failed|fetcherror|timed out|timeout/i.test(
+    msg
+  );
+}
+
+/**
+ * Inspects a Supabase JWT access token for a native `recovery` AMR claim.
+ * Used strictly as a UI routing hint (never grants admin authorization).
+ */
+export function isRecoveryJwtSession(accessToken?: string | null): boolean {
+  if (!accessToken || typeof accessToken !== 'string') return false;
+  try {
+    const parts = accessToken.split('.');
+    if (parts.length < 2) return false;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const decoded =
+      typeof atob === 'function'
+        ? atob(padded)
+        : Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(decoded) as { amr?: Array<{ method?: string } | string> };
+    if (!Array.isArray(payload.amr)) return false;
+    return payload.amr.some(entry =>
+      typeof entry === 'string'
+        ? entry.toLowerCase() === 'recovery'
+        : String(entry?.method || '').toLowerCase() === 'recovery'
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validates that an active Supabase recovery session belongs to an authorized active Admin/Super Admin
  * (never grants access to regular users or bypasses MFA).
@@ -1961,17 +2013,29 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
   error?: string;
 }> {
   if (!isNetworkOnline()) {
-    return { valid: false, error: 'Offline: active Supabase connection is required for password recovery.' };
+    return {
+      valid: false,
+      deniedCode: 'network_or_config',
+      error: 'Offline: active Supabase connection is required for password recovery.',
+    };
   }
   const supabase = getSupabase();
   if (!supabase) {
-    return { valid: false, error: 'Supabase client is not configured.' };
+    return {
+      valid: false,
+      deniedCode: 'network_or_config',
+      error: 'Supabase client is not configured.',
+    };
   }
+
+  // Never let an expired 12h normal-login localStorage marker kill a new recovery session
+  clearLocalAdminSessionState();
 
   try {
     const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
     let sessionUser = sessionData?.session?.user;
     let callbackExchangeError: string | null = null;
+    let callbackExchangeDeniedCode: 'network_or_config' | undefined;
 
     // Inspect fresh URL recovery callbacks FIRST so a stale existing session cannot hijack recovery.
     if (
@@ -1990,23 +2054,55 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
       const isRecoveryHint = sp.get('admin_recovery') === '1' || typeParam === 'recovery';
 
       if (tokenHash && isRecoveryHint) {
-        const { data: verified, error: verifyErr } = await supabase.auth.verifyOtp({
-          token_hash: tokenHash,
-          type: 'recovery',
-        });
-        if (verifyErr) {
-          callbackExchangeError = verifyErr.message || 'Recovery token verification failed.';
+        const otpKey = `otp:${tokenHash}`;
+        if (!handledRecoveryExchangeKeys.has(otpKey)) {
+          const { data: verified, error: verifyErr } = await supabase.auth.verifyOtp({
+            token_hash: tokenHash,
+            type: 'recovery',
+          });
+          if (verifyErr) {
+            callbackExchangeError = verifyErr.message || 'Recovery token verification failed.';
+            if (isNetworkFailureMessage(callbackExchangeError)) {
+              callbackExchangeDeniedCode = 'network_or_config';
+            }
+            return {
+              valid: false,
+              deniedCode: callbackExchangeDeniedCode,
+              error: callbackExchangeError,
+            };
+          }
+          handledRecoveryExchangeKeys.add(otpKey);
+          sessionUser = verified?.session?.user || verified?.user || undefined;
+          if (!sessionUser) {
+            const { data: refreshed } = await supabase.auth.getSession();
+            sessionUser = refreshed?.session?.user;
+          }
         }
-        sessionUser = verified?.session?.user || verified?.user || undefined;
-      } else if (code && isRecoveryHint && !sessionUser) {
-        const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
-        if (exchangeErr) {
-          const msg = exchangeErr.message || 'Recovery code verification failed.';
-          callbackExchangeError = /code verifier|both auth code and code verifier/i.test(msg)
-            ? 'This recovery link must be opened in the same browser where you requested it (PKCE verification failed). Please request a new reset email here.'
-            : msg;
+      } else if (code && isRecoveryHint) {
+        const pkceKey = `pkce:${code}`;
+        if (!handledRecoveryExchangeKeys.has(pkceKey)) {
+          const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+          if (exchangeErr) {
+            const msg = exchangeErr.message || 'Recovery code verification failed.';
+            callbackExchangeError = /code verifier|both auth code and code verifier/i.test(msg)
+              ? 'This recovery link must be opened in the same browser where you requested it (PKCE verification failed). Please request a new reset email here.'
+              : msg;
+            if (isNetworkFailureMessage(msg)) {
+              callbackExchangeDeniedCode = 'network_or_config';
+            }
+            return {
+              valid: false,
+              deniedCode: callbackExchangeDeniedCode,
+              error: callbackExchangeError,
+            };
+          }
+          handledRecoveryExchangeKeys.add(pkceKey);
+          sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
+          if (!sessionUser) {
+            const { data: refreshed } = await supabase.auth.getSession();
+            sessionUser = refreshed?.session?.user;
+          }
         }
-        sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
       } else if (
         accessToken &&
         refreshToken &&
@@ -2019,43 +2115,69 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
         });
         if (hydrateErr) {
           callbackExchangeError = hydrateErr.message || 'Recovery session hydration failed.';
+          if (isNetworkFailureMessage(callbackExchangeError)) {
+            callbackExchangeDeniedCode = 'network_or_config';
+          }
+          return {
+            valid: false,
+            deniedCode: callbackExchangeDeniedCode,
+            error: callbackExchangeError,
+          };
         }
         sessionUser = hydrated?.session?.user || hydrated?.user || undefined;
       } else if (accessToken && !refreshToken && isRecoveryHint) {
-        callbackExchangeError =
-          'Incomplete password recovery token in URL. Please request a new recovery email.';
+        return {
+          valid: false,
+          error: 'Incomplete password recovery token in URL. Please request a new recovery email.',
+        };
       }
     }
 
     if ((sessionErr && !sessionUser) || !sessionUser) {
       return {
         valid: false,
+        deniedCode: callbackExchangeDeniedCode,
         error:
           callbackExchangeError ||
           'No active password recovery session found. Please open the link from your email or request a new reset email.',
       };
     }
 
-    // Confirm authoritative user identity & app_metadata with Supabase Auth server when available
+    // Confirm authoritative user identity & email_confirmed_at with Supabase Auth server
     let verifiedUser = sessionUser;
     try {
       const { data: userRes, error: userErr } = await supabase.auth.getUser();
       if (userErr) {
+        const errMsg = userErr.message || 'Recovery session is invalid or expired. Please request a new reset email.';
         return {
           valid: false,
-          error: userErr.message || 'Recovery session is invalid or expired. Please request a new reset email.',
+          deniedCode: isNetworkFailureMessage(errMsg) ? 'network_or_config' : undefined,
+          error: errMsg,
         };
       }
-      if (userRes?.user) {
-        verifiedUser = userRes.user;
+      if (!userRes?.user) {
+        return {
+          valid: false,
+          error: 'Recovery session is invalid or expired. Please request a new reset email.',
+        };
       }
-    } catch {
-      // Keep sessionUser if getUser threw a transient non-auth error
+      verifiedUser = userRes.user;
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Unable to verify recovery session with Supabase Auth.';
+      return {
+        valid: false,
+        deniedCode: 'network_or_config',
+        error: `Unable to verify recovery session with Supabase Auth: ${errMsg}`,
+      };
     }
 
     const roleInfo = await verifyUserAdminRole(verifiedUser);
     if (!roleInfo.isAdmin || !roleInfo.isActive) {
-      await signOutAdmin();
+      if (roleInfo.deniedCode !== 'network_or_config') {
+        await signOutAdmin();
+      } else {
+        clearLocalAdminSessionState();
+      }
       return {
         valid: false,
         deniedCode: roleInfo.deniedCode || 'not_authorized',
@@ -2077,9 +2199,11 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
       mfaStatus,
     };
   } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Failed to validate password recovery session.';
     return {
       valid: false,
-      error: err instanceof Error ? err.message : 'Failed to validate password recovery session.',
+      deniedCode: isNetworkFailureMessage(msg) ? 'network_or_config' : undefined,
+      error: msg,
     };
   }
 }
@@ -2112,7 +2236,9 @@ export async function stepUpRecoveryTotp(
     }
     const roleInfo = await verifyUserAdminRole(sessionUser);
     if (!roleInfo.isAdmin || !roleInfo.isActive) {
-      await signOutAdmin();
+      if (roleInfo.deniedCode !== 'network_or_config') {
+        await signOutAdmin();
+      }
       return { success: false, error: roleInfo.deniedReason || 'Admin access revoked or inactive.' };
     }
 
@@ -2141,23 +2267,40 @@ export async function completeAdminPasswordRecovery(newPassword: string): Promis
   requiresMfaStepUp?: boolean;
   mfaMode?: 'challenge' | 'enroll';
   mfaStatus?: MfaAssuranceStatus;
+  deniedCode?: AdminAuthErrorCode;
   error?: string;
 }> {
   if (!isNetworkOnline()) {
-    return { success: false, error: 'Offline: active Supabase connection is required.' };
+    return {
+      success: false,
+      deniedCode: 'network_or_config',
+      error: 'Offline: active Supabase connection is required.',
+    };
   }
   if (!newPassword || newPassword.length < 8) {
-    return { success: false, error: 'New password must be at least 8 characters long.' };
+    return {
+      success: false,
+      deniedCode: 'invalid_input',
+      error: 'New password must be at least 8 characters long.',
+    };
   }
   const supabase = getSupabase();
   if (!supabase) {
-    return { success: false, error: 'Supabase client is not configured.' };
+    return {
+      success: false,
+      deniedCode: 'network_or_config',
+      error: 'Supabase client is not configured.',
+    };
   }
 
   try {
     const check = await verifyRecoverySessionAdminAccess();
     if (!check.valid) {
-      return { success: false, error: check.error };
+      return {
+        success: false,
+        deniedCode: check.deniedCode,
+        error: check.error,
+      };
     }
 
     const { error } = await supabase.auth.updateUser({ password: newPassword });
@@ -2181,6 +2324,9 @@ export async function completeAdminPasswordRecovery(newPassword: string): Promis
       }
       return { success: false, error: msg };
     }
+
+    handledRecoveryExchangeKeys.clear();
+    clearLocalAdminSessionState();
 
     // Preserve authenticated session and enforce strict Admin RBAC + AAL2 MFA check
     const postUpdateSession = await validateCurrentAdminSession();
@@ -2207,9 +2353,12 @@ export async function completeAdminPasswordRecovery(newPassword: string): Promis
       };
     }
 
-    await signOutAdmin();
+    if (postUpdateSession.errorCode !== 'network_or_config') {
+      await signOutAdmin();
+    }
     return {
       success: false,
+      deniedCode: postUpdateSession.errorCode,
       error:
         postUpdateSession.error ||
         'Access Denied: Admin authorization or session could not be verified after password update.',

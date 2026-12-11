@@ -44,6 +44,9 @@ DECLARE
   v_unlinked_count bigint := 0;
   v_existing_policies text;
   v_unknown_policies text;
+  v_existing_triggers text;
+  v_bad_triggers text;
+  v_stale_fn_defs text;
   v_existing_table_grants text;
   v_existing_col_grants text;
 BEGIN
@@ -92,17 +95,46 @@ BEGIN
     RAISE EXCEPTION 'PREFLIGHT FAILED: Verified Super Admin row (id=a2163b72-9f0a-4352-9472-b574858e500e, skimraiali786@gmail.com, super_admin, active) was not found. Aborting safely.';
   END IF;
 
-  IF to_regclass('auth.users') IS NOT NULL THEN
-    SELECT count(*)
-    INTO v_unlinked_count
-    FROM public.admin_users a
-    WHERE NOT EXISTS (
-      SELECT 1
-      FROM auth.users u
-      WHERE u.id::text = a.id
-        AND u.deleted_at IS NULL
-    );
+  IF EXISTS (
+    SELECT 1
+    FROM public.admin_users c
+    WHERE (
+      lower(trim(c.id)) = 'a2163b72-9f0a-4352-9472-b574858e500e'
+      OR lower(trim(coalesce(c.identifier, ''))) = 'skimraiali786@gmail.com'
+    )
+    AND (
+      coalesce(c.is_active, true) = false
+      OR lower(trim(c.id)) <> 'a2163b72-9f0a-4352-9472-b574858e500e'
+      OR lower(trim(coalesce(c.identifier, ''))) <> 'skimraiali786@gmail.com'
+    )
+  ) THEN
+    RAISE EXCEPTION 'PREFLIGHT FAILED: Conflicting or duplicate admin_users row detected for Verified Super Admin (a2163b72-9f0a-4352-9472-b574858e500e / skimraiali786@gmail.com). Resolve conflict before applying Migration 12.';
   END IF;
+
+  IF to_regclass('auth.users') IS NULL THEN
+    RAISE EXCEPTION 'PREFLIGHT FAILED: auth.users relation is missing or inaccessible.';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM auth.users u
+    WHERE u.id = 'a2163b72-9f0a-4352-9472-b574858e500e'::uuid
+      AND u.deleted_at IS NULL
+      AND u.email_confirmed_at IS NOT NULL
+      AND lower(trim(coalesce(u.email, ''))) = 'skimraiali786@gmail.com'
+  ) THEN
+    RAISE EXCEPTION 'PREFLIGHT FAILED: Verified Super Admin auth.users record (a2163b72-9f0a-4352-9472-b574858e500e / skimraiali786@gmail.com) is missing, deleted, or unconfirmed in auth.users.';
+  END IF;
+
+  SELECT count(*)
+  INTO v_unlinked_count
+  FROM public.admin_users a
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM auth.users u
+    WHERE u.id::text = a.id
+      AND u.deleted_at IS NULL
+  );
 
   SELECT coalesce(
     string_agg(format('%I (%s %s -> %s)', policyname, permissive, cmd, array_to_string(roles, ',')), '; '),
@@ -141,6 +173,42 @@ BEGIN
     RAISE EXCEPTION 'PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES: Unknown existing RLS policy(ies) detected on public.admin_users: %. Inspect and drop or reconcile manually before applying Migration 12.', v_unknown_policies;
   END IF;
 
+  -- Inspect existing non-internal triggers on public.admin_users and abort if any references nonexistent columns
+  SELECT coalesce(string_agg(format('%I -> %s', t.tgname, p.oid::regprocedure), '; '), 'NONE')
+  INTO v_existing_triggers
+  FROM pg_trigger t
+  JOIN pg_proc p ON p.oid = t.tgfoid
+  WHERE t.tgrelid = 'public.admin_users'::regclass
+    AND NOT t.tgisinternal;
+
+  SELECT string_agg(format('%I (%s)', t.tgname, p.oid::regprocedure), '; ')
+  INTO v_bad_triggers
+  FROM pg_trigger t
+  JOIN pg_proc p ON p.oid = t.tgfoid
+  WHERE t.tgrelid = 'public.admin_users'::regclass
+    AND NOT t.tgisinternal
+    AND pg_get_functiondef(p.oid) ~* '\y(user_id|password_hash)\y';
+
+  IF v_bad_triggers IS NOT NULL THEN
+    RAISE EXCEPTION 'PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES: Trigger(s) on public.admin_users reference nonexistent column (user_id/password_hash): %. Drop or update trigger(s) manually first.', v_bad_triggers;
+  END IF;
+
+  -- Detect stale helper functions in live DB referencing user_id (Section 2 will replace them cleanly)
+  SELECT coalesce(string_agg(p.oid::regprocedure::text, ', '), 'NONE')
+  INTO v_stale_fn_defs
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = 'public'
+    AND p.proname IN (
+      'is_verified_admin_auth_user',
+      'has_no_conflicting_admin_identity',
+      'is_super_admin',
+      'is_admin',
+      'has_admin_permission',
+      'is_finvoyage_admin'
+    )
+    AND pg_get_functiondef(p.oid) ~* '\yuser_id\y';
+
   SELECT coalesce(string_agg(format('%s:%s', grantee, privilege_type), ', '), 'NONE')
   INTO v_existing_table_grants
   FROM information_schema.role_table_grants
@@ -155,8 +223,8 @@ BEGIN
     AND table_name = 'admin_users'
     AND grantee IN ('PUBLIC', 'anon', 'authenticated');
 
-  RAISE NOTICE 'FINVOYAGE PREFLIGHT OK: admins=%, unlinked_id_rows=%, policies=[%], table_grants=[%], column_grants=[%]',
-    v_admin_count, v_unlinked_count, v_existing_policies, v_existing_table_grants, v_existing_col_grants;
+  RAISE NOTICE 'FINVOYAGE PREFLIGHT OK: admins=%, unlinked_id_rows=%, policies=[%], triggers=[%], stale_user_id_helpers=[%], table_grants=[%], column_grants=[%]',
+    v_admin_count, v_unlinked_count, v_existing_policies, v_existing_triggers, v_stale_fn_defs, v_existing_table_grants, v_existing_col_grants;
 END
 $$;
 
@@ -297,7 +365,9 @@ AS $$
           AND lower(trim(coalesce(a.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
           AND lower(trim(coalesce(a.role, ''))) IN ('super_admin', 'admin')
           AND coalesce(a.is_active, true) = true
-          AND coalesce((a.permissions ->> perm_key)::boolean, false) = true
+          AND nullif(trim(coalesce(perm_key, '')), '') IS NOT NULL
+          AND jsonb_typeof(a.permissions -> perm_key) = 'boolean'
+          AND (a.permissions ->> perm_key)::boolean = true
       )
     )
   );
@@ -418,6 +488,16 @@ CREATE POLICY "Super admin update admins"
   WITH CHECK (
     public.is_super_admin()
     AND lower(trim(coalesce(role, ''))) IN ('super_admin', 'admin')
+    AND (
+      (
+        lower(trim(id)) <> lower(trim(auth.uid()::text))
+        AND id <> 'a2163b72-9f0a-4352-9472-b574858e500e'
+      )
+      OR (
+        lower(trim(coalesce(role, ''))) = 'super_admin'
+        AND coalesce(is_active, false) = true
+      )
+    )
   );
 
 CREATE POLICY "Super admin delete admins"
@@ -443,6 +523,8 @@ DECLARE
   v_bad_auth_tbl_privs text;
   v_pw_col_privs bigint := 0;
   v_bad_auth_col_privs text;
+  v_stale_fns text;
+  v_stale_pols text;
   v_super_preserved boolean := false;
 BEGIN
   SELECT relrowsecurity
@@ -552,6 +634,39 @@ BEGIN
     RAISE EXCEPTION 'SECURITY ASSERTION FAILED: authenticated holds unexpected column privilege(s): %', v_bad_auth_col_privs;
   END IF;
 
+  SELECT string_agg(p.oid::regprocedure::text, ', ')
+  INTO v_stale_fns
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = 'public'
+    AND p.proname IN (
+      'is_verified_admin_auth_user',
+      'has_no_conflicting_admin_identity',
+      'is_super_admin',
+      'is_admin',
+      'has_admin_permission',
+      'is_finvoyage_admin'
+    )
+    AND pg_get_functiondef(p.oid) ~* '\y(user_id|password_hash)\y';
+
+  IF v_stale_fns IS NOT NULL THEN
+    RAISE EXCEPTION 'SECURITY ASSERTION FAILED: Helper function(s) still reference nonexistent user_id/password_hash: %', v_stale_fns;
+  END IF;
+
+  SELECT string_agg(policyname, ', ')
+  INTO v_stale_pols
+  FROM pg_policies
+  WHERE schemaname = 'public'
+    AND tablename = 'admin_users'
+    AND (
+      coalesce(qual, '') ~* '\y(user_id|password_hash)\y'
+      OR coalesce(with_check, '') ~* '\y(user_id|password_hash)\y'
+    );
+
+  IF v_stale_pols IS NOT NULL THEN
+    RAISE EXCEPTION 'SECURITY ASSERTION FAILED: RLS policy(ies) on public.admin_users still reference nonexistent user_id/password_hash: %', v_stale_pols;
+  END IF;
+
   SELECT EXISTS (
     SELECT 1
     FROM public.admin_users
@@ -563,6 +678,17 @@ BEGIN
 
   IF NOT v_super_preserved THEN
     RAISE EXCEPTION 'SECURITY ASSERTION FAILED: Verified Super Admin row was altered or removed.';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM auth.users u
+    WHERE u.id = 'a2163b72-9f0a-4352-9472-b574858e500e'::uuid
+      AND u.deleted_at IS NULL
+      AND u.email_confirmed_at IS NOT NULL
+      AND lower(trim(coalesce(u.email, ''))) = 'skimraiali786@gmail.com'
+  ) THEN
+    RAISE EXCEPTION 'SECURITY ASSERTION FAILED: Super Admin auth.users verification check failed (ensure executing role has SELECT on auth.users).';
   END IF;
 END
 $$;

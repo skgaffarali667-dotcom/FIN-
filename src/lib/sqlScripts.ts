@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS public.admin_users (
   id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
   identifier text NOT NULL UNIQUE,
   full_name text NOT NULL DEFAULT 'Administrator',
-  password_hash text,
+  password_has text NOT NULL DEFAULT 'supabase_auth_managed',
   role text NOT NULL DEFAULT 'admin' CHECK (role IN ('super_admin', 'admin')),
   permissions jsonb NOT NULL DEFAULT '{
     "dashboard": false,
@@ -91,7 +91,68 @@ ALTER TABLE public.admin_activity_logs ADD COLUMN IF NOT EXISTS client_info text
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_created ON public.admin_activity_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_admin_activity_logs_module ON public.admin_activity_logs(module);
 
--- Verified Super Admin Check (requires AAL2 MFA + active admin_users row or non-disabled server app_metadata — NEVER user_metadata or hardcoded email bypass)
+-- Fail-closed auth.users email confirmation check
+CREATE OR REPLACE FUNCTION public.is_verified_admin_auth_user()
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_jwt_email text := lower(trim(coalesce(auth.jwt() ->> 'email', '')));
+  v_confirmed boolean := false;
+BEGIN
+  IF v_uid IS NULL OR nullif(v_jwt_email, '') IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM auth.users u
+    WHERE u.id = v_uid
+      AND u.deleted_at IS NULL
+      AND u.email_confirmed_at IS NOT NULL
+      AND lower(trim(coalesce(u.email, ''))) = v_jwt_email
+  )
+  INTO v_confirmed;
+
+  RETURN coalesce(v_confirmed, false);
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    RETURN false;
+END
+$$;
+
+-- Zero-argument conflict detector executed under SECURITY DEFINER (prevents RLS recursion)
+CREATE OR REPLACE FUNCTION public.has_no_conflicting_admin_identity()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT (
+    auth.uid() IS NOT NULL
+    AND nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '') IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users c
+      WHERE (
+        lower(trim(c.id)) = lower(trim(auth.uid()::text))
+        OR lower(trim(c.identifier)) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+      )
+      AND (
+        coalesce(c.is_active, true) = false
+        OR lower(trim(c.id)) <> lower(trim(auth.uid()::text))
+        OR lower(trim(coalesce(c.identifier, ''))) <> lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+      )
+    )
+  );
+$$;
+
+-- Verified Super Admin Check (strict id = auth.uid()::text + verified email + AAL2 MFA + active DB row; zero email/app_metadata bypass)
 CREATE OR REPLACE FUNCTION public.is_super_admin()
 RETURNS boolean
 LANGUAGE sql
@@ -100,27 +161,31 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT (
-    coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    auth.uid() IS NOT NULL
+    AND coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    AND public.is_verified_admin_auth_user()
+    AND public.has_no_conflicting_admin_identity()
     AND NOT EXISTS (
       SELECT 1
       FROM public.admin_users d
-      WHERE lower(d.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
-        AND coalesce(d.is_active, true) = false
-    )
-    AND (
-      coalesce((auth.jwt() -> 'app_metadata' ->> 'role'), '') = 'super_admin'
-      OR EXISTS (
-        SELECT 1
-        FROM public.admin_users a
-        WHERE lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
-          AND lower(a.role) = 'super_admin'
-          AND coalesce(a.is_active, true) = true
+      WHERE (
+        lower(trim(d.id)) = lower(trim(auth.uid()::text))
+        OR lower(trim(coalesce(d.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
       )
+      AND coalesce(d.is_active, true) = false
+    )
+    AND EXISTS (
+      SELECT 1
+      FROM public.admin_users a
+      WHERE lower(trim(a.id)) = lower(trim(auth.uid()::text))
+        AND lower(trim(coalesce(a.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+        AND lower(trim(coalesce(a.role, ''))) = 'super_admin'
+        AND coalesce(a.is_active, true) = true
     )
   );
 $$;
 
--- Active Admin Check (requires AAL2 MFA + Super Admin OR enabled Admin in public.admin_users)
+-- Active Admin Check (requires AAL2 MFA + active Super Admin or Admin in public.admin_users)
 CREATE OR REPLACE FUNCTION public.is_admin()
 RETURNS boolean
 LANGUAGE sql
@@ -129,15 +194,17 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT (
-    coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
-    AND (
-      public.is_super_admin()
-      OR EXISTS (
-        SELECT 1
-        FROM public.admin_users a
-        WHERE lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
-          AND coalesce(a.is_active, true) = true
-      )
+    auth.uid() IS NOT NULL
+    AND coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    AND public.is_verified_admin_auth_user()
+    AND public.has_no_conflicting_admin_identity()
+    AND EXISTS (
+      SELECT 1
+      FROM public.admin_users a
+      WHERE lower(trim(a.id)) = lower(trim(auth.uid()::text))
+        AND lower(trim(coalesce(a.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+        AND lower(trim(coalesce(a.role, ''))) IN ('super_admin', 'admin')
+        AND coalesce(a.is_active, true) = true
     )
   );
 $$;
@@ -151,15 +218,22 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT (
-    coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    auth.uid() IS NOT NULL
+    AND coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    AND public.is_verified_admin_auth_user()
+    AND public.has_no_conflicting_admin_identity()
     AND (
       public.is_super_admin()
       OR EXISTS (
         SELECT 1
         FROM public.admin_users a
-        WHERE lower(a.identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        WHERE lower(trim(a.id)) = lower(trim(auth.uid()::text))
+          AND lower(trim(coalesce(a.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+          AND lower(trim(coalesce(a.role, ''))) IN ('super_admin', 'admin')
           AND coalesce(a.is_active, true) = true
-          AND coalesce((a.permissions ->> perm_key)::boolean, false) = true
+          AND nullif(trim(coalesce(perm_key, '')), '') IS NOT NULL
+          AND jsonb_typeof(a.permissions -> perm_key) = 'boolean'
+          AND (a.permissions ->> perm_key)::boolean = true
       )
     )
   );
@@ -176,25 +250,33 @@ AS $$
   SELECT public.is_admin();
 $$;
 
-REVOKE ALL ON FUNCTION public.is_super_admin() FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.has_admin_permission(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.is_finvoyage_admin() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_verified_admin_auth_user() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.has_no_conflicting_admin_identity() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.is_super_admin() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.has_admin_permission(text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.is_finvoyage_admin() FROM PUBLIC, anon;
 
+GRANT EXECUTE ON FUNCTION public.is_verified_admin_auth_user() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.has_no_conflicting_admin_identity() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_super_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.has_admin_permission(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_finvoyage_admin() TO authenticated;
 
--- RLS on admin_users & append-only admin_activity_logs
+-- RLS on admin_users (least-privilege column grants, zero password_has exposure) & append-only admin_activity_logs
 ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_activity_logs ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE public.admin_users FROM PUBLIC, anon;
-GRANT SELECT ON TABLE public.admin_users TO authenticated;
-GRANT INSERT, UPDATE, DELETE ON TABLE public.admin_users TO authenticated;
+REVOKE ALL ON TABLE public.admin_users FROM PUBLIC, anon, authenticated;
+REVOKE ALL (password_has) ON TABLE public.admin_users FROM PUBLIC, anon, authenticated;
+GRANT SELECT (id, identifier, full_name, role, permissions, is_active, created_by, created_at, updated_at) ON TABLE public.admin_users TO authenticated;
+GRANT UPDATE (full_name, role, permissions, is_active, updated_at) ON TABLE public.admin_users TO authenticated;
+GRANT DELETE ON TABLE public.admin_users TO authenticated;
 
 DROP POLICY IF EXISTS "Admins read own or all if super admin" ON public.admin_users;
 DROP POLICY IF EXISTS "Super admin manage all admins" ON public.admin_users;
+DROP POLICY IF EXISTS "Super admin update admins" ON public.admin_users;
+DROP POLICY IF EXISTS "Super admin delete admins" ON public.admin_users;
 
 CREATE POLICY "Admins read own or all if super admin"
   ON public.admin_users
@@ -202,17 +284,45 @@ CREATE POLICY "Admins read own or all if super admin"
   TO authenticated
   USING (
     public.is_super_admin()
-    OR id = auth.uid()::text
-    OR (user_id IS NOT NULL AND user_id = auth.uid())
-    OR lower(identifier) = lower(coalesce(auth.jwt() ->> 'email', ''))
+    OR (
+      auth.uid() IS NOT NULL
+      AND public.is_verified_admin_auth_user()
+      AND public.has_no_conflicting_admin_identity()
+      AND coalesce(is_active, true) = true
+      AND lower(trim(id)) = lower(trim(auth.uid()::text))
+      AND lower(trim(coalesce(identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+    )
   );
 
-CREATE POLICY "Super admin manage all admins"
+CREATE POLICY "Super admin update admins"
   ON public.admin_users
-  FOR ALL
+  FOR UPDATE
   TO authenticated
   USING (public.is_super_admin())
-  WITH CHECK (public.is_super_admin());
+  WITH CHECK (
+    public.is_super_admin()
+    AND lower(trim(coalesce(role, ''))) IN ('super_admin', 'admin')
+    AND (
+      (
+        lower(trim(id)) <> lower(trim(auth.uid()::text))
+        AND id <> 'a2163b72-9f0a-4352-9472-b574858e500e'
+      )
+      OR (
+        lower(trim(coalesce(role, ''))) = 'super_admin'
+        AND coalesce(is_active, false) = true
+      )
+    )
+  );
+
+CREATE POLICY "Super admin delete admins"
+  ON public.admin_users
+  FOR DELETE
+  TO authenticated
+  USING (
+    public.is_super_admin()
+    AND lower(trim(id)) <> lower(trim(auth.uid()::text))
+    AND lower(trim(coalesce(role, ''))) <> 'super_admin'
+  );
 
 DROP POLICY IF EXISTS "Admins insert activity logs" ON public.admin_activity_logs;
 DROP POLICY IF EXISTS "Admins read activity logs" ON public.admin_activity_logs;

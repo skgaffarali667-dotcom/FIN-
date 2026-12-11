@@ -11,11 +11,17 @@ import { Sha256Verifier } from './components/Sha256Verifier';
 import { Footer } from './components/Footer';
 import { AdminAuthView, PendingMfaSessionState } from './components/admin/AdminAuthView';
 import { AdminDashboard } from './components/admin/AdminDashboard';
-import { getSupabase, isNetworkOnline } from './lib/supabase';
+import {
+  clearPasswordRecoveryObserved,
+  getSupabase,
+  isNetworkOnline,
+  wasPasswordRecoveryEventObserved,
+} from './lib/supabase';
 import {
   validateCurrentAdminSession,
   signOutAdmin,
   extractRecoveryCallbackState,
+  isRecoveryJwtSession,
   AdminAuthResult,
 } from './lib/authService';
 import { AuthenticatedAdminContext } from './types/finvoyage';
@@ -25,27 +31,33 @@ const INITIAL_RECOVERY_STATE =
   typeof window !== 'undefined'
     ? extractRecoveryCallbackState(window.location.search, window.location.hash)
     : { isRecoveryCallback: false, hasRecoveryError: false };
+const INITIAL_HAS_ADMIN_RECOVERY_QUERY =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search.replace(/^\?/, '')).get('admin_recovery') === '1';
+const INITIAL_RECOVERY_ACTIVE =
+  INITIAL_RECOVERY_STATE.isRecoveryCallback || wasPasswordRecoveryEventObserved();
 
 export default function App() {
-  const [isAdminView, setIsAdminView] = useState(INITIAL_RECOVERY_STATE.isRecoveryCallback);
+  const [isAdminView, setIsAdminView] = useState(INITIAL_RECOVERY_ACTIVE);
   const [adminUser, setAdminUser] = useState<string | null>(null);
   const [adminContext, setAdminContext] = useState<AuthenticatedAdminContext | null>(null);
   const [pendingMfaSession, setPendingMfaSession] = useState<PendingMfaSessionState | null>(null);
   const [isPasswordRecoveryMode, setIsPasswordRecoveryMode] = useState(
-    INITIAL_RECOVERY_STATE.isRecoveryCallback
+    INITIAL_RECOVERY_ACTIVE
   );
   const [passwordRecoveryError, setPasswordRecoveryError] = useState<string | null>(
     INITIAL_RECOVERY_STATE.hasRecoveryError
       ? INITIAL_RECOVERY_STATE.errorMessage || 'Invalid or expired password recovery link.'
       : null
   );
-  const isPasswordRecoveryRef = useRef(INITIAL_RECOVERY_STATE.isRecoveryCallback);
+  const isPasswordRecoveryRef = useRef(INITIAL_RECOVERY_ACTIVE);
   const [releases, setReleases] = useState<AppRelease[]>([]);
   const [releasesError, setReleasesError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isOnline, setIsOnline] = useState<boolean>(isNetworkOnline());
 
   const clearPasswordRecoveryState = () => {
+    clearPasswordRecoveryObserved();
     isPasswordRecoveryRef.current = false;
     setIsPasswordRecoveryMode(false);
     setPasswordRecoveryError(null);
@@ -110,17 +122,36 @@ export default function App() {
     handleHash();
     window.addEventListener('hashchange', handleHash);
 
-    if (INITIAL_RECOVERY_STATE.isRecoveryCallback) {
+    const supabase = getSupabase();
+
+    if (INITIAL_RECOVERY_ACTIVE) {
+      isPasswordRecoveryRef.current = true;
+      setIsPasswordRecoveryMode(true);
       setIsAdminView(true);
       if (INITIAL_RECOVERY_STATE.hasRecoveryError && typeof window !== 'undefined') {
         window.history.replaceState(null, '', `${window.location.pathname}#admin`);
       }
+    } else if (INITIAL_HAS_ADMIN_RECOVERY_QUERY && supabase) {
+      void supabase.auth.getSession().then(({ data }) => {
+        if (
+          wasPasswordRecoveryEventObserved() ||
+          isRecoveryJwtSession(data?.session?.access_token)
+        ) {
+          isPasswordRecoveryRef.current = true;
+          setIsPasswordRecoveryMode(true);
+          setPasswordRecoveryError(null);
+          setPendingMfaSession(null);
+          setAdminUser(null);
+          setAdminContext(null);
+          setIsAdminView(true);
+          return;
+        }
+        validateCurrentAdminSession().then(applySessionCheckResult);
+      });
     } else {
       // Verify current active session with strict Admin Role + AAL2 MFA + Permission check on load
       validateCurrentAdminSession().then(applySessionCheckResult);
     }
-
-    const supabase = getSupabase();
     let authSubscription: { unsubscribe: () => void } | null = null;
     if (supabase) {
       const { data: listener } = supabase.auth.onAuthStateChange(async (event, session) => {
@@ -278,6 +309,7 @@ export default function App() {
               }
             }}
             onCancel={() => {
+              clearPasswordRecoveryObserved();
               isPasswordRecoveryRef.current = false;
               setIsPasswordRecoveryMode(false);
               setPasswordRecoveryError(null);
