@@ -4,48 +4,49 @@
 
 ## 1. Repaired Vulnerabilities & Codebase Hardening
 
-1. **Removed Hardcoded Super Admin Authorization Bypasses (Client, Edge Functions, and PostgreSQL RLS)**
-   - **Previous Risk**: `verifyUserAdminRole()` (`src/lib/authService.ts`), Edge Functions (`create-admin-user`, `manage-admin-mfa`, `send-fcm-broadcast`), and SQL helper `public.is_super_admin()` checked hardcoded email allowlists (`skimraiali786@gmail.com`, `finvoyage2026@gmail.com`, `skgaffarali667@gmail.com`, `admin@finvoyage.in`), allowing deactivated or removed accounts (`admin_users.is_active = false`) to retain Super Admin access.
-   - **Fix Applied**:
-     - `src/lib/authService.ts` (`312-386`): Removed `isDesignatedSuperAdminEmail(emailLower)` from `verifyUserAdminRole()`. Now queries `public.admin_users` **first** and immediately denies authentication if `is_active === false`, before evaluating server-set `user.app_metadata?.role === 'super_admin'`.
-     - `supabase/functions/create-admin-user/index.ts` (`159-188`), `supabase/functions/manage-admin-mfa/index.ts` (`124-153`), `supabase/functions/send-fcm-broadcast/index.ts` (`174-215`): Removed `DESIGNATED_SUPER_ADMINS` authorization bypasses and rejected callers whose `admin_users.is_active === false` (`explicitlyDisabled`) even if `app_metadata` contains `super_admin`.
-     - `src/lib/sqlScripts.ts` (`95-123`), `supabase/migrations/20261124_01_rbac_booking_wallet_atomic_rpcs.sql` (`95-123`), `supabase/migrations/20261124_finvoyage_booking_payment_repair.sql` (`205-233`), `supabase/migrations/20261127_06_security_and_contract_repairs.sql` (`41-67`), and `supabase/migrations/20261204_07_canonical_contract_rls_and_apk_alignment.sql` (`349-374`): Updated `public.is_super_admin()` to require `aal = 'aal2'`, explicitly block any row with `coalesce(d.is_active, true) = false`, and remove hardcoded email allowlists.
+1. **Consolidated Live Database & Security Repair Migration (`supabase/migrations/20261210_08_master_live_security_and_consistency_repair.sql`)**
+   - **Previous Live State Risks**:
+     - `public.admin_users` had Row Level Security enabled with zero policies, blocking sub-admin checks and disabling active-status verification during sign-in.
+     - Base production tables (`fundora_users`, `fundora_bookings`, `fundora_winners`, `fundora_withdrawals`, `fundora_settings`) had over-permissive `PUBLIC ALL` (`USING (true)` / `WITH CHECK (true)`) policies and excessive table privileges.
+     - Legacy functions (`book_seat`, `verify_and_credit_deposit`, `is_finvoyage_admin`, `rls_auto_enable`) lacked `search_path = public` pinning or allowed unauthenticated `anon` execution of direct booking confirmation / deposit credit flows.
+     - Legacy compatibility views (`users`, `bookings`, `winners`, `deposits`, `withdrawals`, `settings`) lacked explicit `security_invoker = true` isolation and `password_hash` revocation on `public.users`.
+     - Missing storage buckets (`finvoyage-apk-releases`, `support-attachments`) and missing private folder-ownership isolation on `payment-proofs`.
+   - **Fix Prepared in Migration 08 (Non-Destructive, Review-First)**:
+     - Preserves all existing rows in `fundora_users`, `fundora_bookings` (including historical Seat 1 records), `fundora_withdrawals`, `fundora_winners`, `fundora_settings`, `admin_users`, and Merchant UPI `Q164166564@ybl`.
+     - Adds explicit `admin_users` RLS policies (AAL1 own-row `SELECT` for active-status verification, AAL2 Super Admin management) and aligns `is_finvoyage_admin()` with `is_admin()`.
+     - Dynamically drops open `PUBLIC ALL` / permissive policies across all five `fundora_*` base tables, revokes `TRUNCATE, TRIGGER, REFERENCES` and `anon` write/PII privileges, and replaces them with least-privilege authenticated/owner/admin policies.
+     - Locks legacy `book_seat` and `verify_and_credit_deposit` away from `PUBLIC`, `anon`, and `authenticated` (retaining `service_role` compatibility while client/admin flows use atomic RPCs), and pins `SET search_path = public`.
+     - Sets `security_invoker = true` on all six legacy views and `latest_apk_release`, revokes write privileges on views, and revokes `SELECT (password_hash)` from `PUBLIC, anon, authenticated`.
+     - Enforces 180-seat boundaries (`seat_number BETWEEN 1 AND 180`), advisory-locked atomic booking & verification RPCs, post-repair partial unique indexes, private folder-owned storage RLS on `payment-proofs` and `support-attachments`, and provisions `finvoyage-apk-releases` for `com.aistudio.finvoyage.bktix`.
 
-2. **Replaced Wildcard CORS (`*`) on Privileged Admin Edge Functions**
-   - **Previous Risk**: `create-admin-user`, `manage-admin-mfa`, and `send-fcm-broadcast` returned `Access-Control-Allow-Origin: *`.
-   - **Fix Applied**: Replaced wildcard CORS with `buildCorsHeaders(req)` + `Vary: Origin` allowing `https://update.finvoyage.in`, `https://finvoyage.in`, `http://localhost:3000`, `http://127.0.0.1:3000`, `https://*.scf.usercontent.goog`, and `ADMIN_ALLOWED_ORIGINS` env overrides (`mobile-auth-bridge` retains `*` intentionally as the public APK auth endpoint).
+2. **Server-Side APK Signup Bridge (`supabase/functions/mobile-auth-bridge/index.ts`)**
+   - Added validated `mode: 'signup'` support using bcrypt hashing, strict 10-digit mobile duplicate rejection (`409 Conflict`), server-enforced zero initial wallet/earning balances, `role: 'user'`, and `auth.users` linking so revoking unauthenticated `anon INSERT` on `fundora_users` does not disrupt new Android APK registrations.
 
-3. **Fixed JavaScript Template Literal Regex Corruption in Generated PostgreSQL SQL (`src/lib/sqlScripts.ts`)**
-   - **Previous Risk**: 23 occurrences of single-escaped `'\D'` and `'\s+'` inside JS template strings in `buildMasterSystemMigrationSql()` dropped the backslash at runtime, emitting literal `'D'` (corrupting 10-digit `+91` mobile normalization across `record_user_heartbeat`, `adjust_fundora_wallet_atomic`, `process_fundora_withdrawal_atomic`, `submit_booking_payment_atomic`, and `wallet_transactions` RLS) and literal `'s+'` (stripping lowercase `'s'` instead of whitespace in UTR duplicate guards).
-   - **Fix Applied**: Properly double-escaped all 23 occurrences to `'\\D'` and `'\\s+'` in `src/lib/sqlScripts.ts`. Verified `buildMasterSystemMigrationSql(null)` now outputs 0 corrupted patterns and 29 valid `'\D'` + 10 valid `'\s+'` patterns.
+3. **Winner Date Validation & SQL Generator Parity (`src/lib/finvoyageService.ts`, `src/lib/sqlScripts.ts`)**
+   - `publishMonthlyWinner()` now validates optional `winner_date` strings via `normalizeCampaignDate()` before calling `publish_monthly_winner`.
+   - Synced `sqlScripts.ts` (`process_fundora_withdrawal_atomic` `NO_DATA_FOUND` / `TOO_MANY_ROWS` handling, `is_finvoyage_admin()` alignment, and legacy view/function hardening) while preserving proper double-escaped regexes (`\\D`, `\\s+`).
 
-4. **Preserved Admin Suspend/Deactivate Capability in Migration 07 Column-Level Protection**
-   - **Previous Risk**: `20261204_07_canonical_contract_rls_and_apk_alignment.sql` revoked `UPDATE (is_active, is_blocked, is_deactivated)` from both `anon` and `authenticated`, which would break `toggleUserBlockStatus()` (`src/lib/finvoyageService.ts:1533`) and `toggleUserDeactivation()` (`src/lib/finvoyageService.ts:1575`).
-   - **Fix Applied**: `20261204_07` (`375-445`) and `src/lib/sqlScripts.ts` (`991-1045`) revoke `SELECT (password_hash)` and `UPDATE (password_hash, wallet_balance, total_earning, role, referred_by)` from `anon, authenticated`, while revoking `UPDATE (is_active, is_blocked, is_deactivated, account_status, admin_notes)` from `anon` only — keeping `authenticated` strictly guarded by the AAL2-enforced `guard_user_sensitive_columns()` `BEFORE UPDATE` trigger.
-
-5. **Aligned Legacy Package ID & Blocked Non-HTTP APK Download URLs**
-   - Updated `supabase/migrations/20261124_03_notifications_support_app_config.sql:520` and `supabase/migrations/20261124_finvoyage_booking_payment_repair.sql:12` from `in.finvoyage.app` to `com.aistudio.finvoyage.bktix`.
-   - Hardened `getAndroidDownloadUrl()` (`src/lib/apkUtils.ts:216-234`) to allow only `https:` and `http:` schemes, blocking `javascript:` and `data:` XSS vectors.
+4. **Prior Verified Hardening Preserved**
+   - Removed hardcoded Super Admin email bypasses from `verifyUserAdminRole()`, Edge Functions (`create-admin-user`, `manage-admin-mfa`, `send-fcm-broadcast`), and SQL RBAC helpers (`is_super_admin()` requires AAL2 MFA and blocks `is_active = false`).
+   - Replaced wildcard CORS (`*`) on admin Edge Functions with explicit origin allowlists including `https://fin-two-lac.vercel.app`.
+   - Preserved `getAndroidDownloadUrl()` `https:` / `http:` scheme filtering against `javascript:` and `data:` payloads.
 
 ## 2. Residual Risks & External Dependencies
 
 - **Unpatched Transitive Advisory (`bun audit`)**: `ws@8.22.1` (High DoS advisory `GHSA-37g9-w4hg-h9qr`) via `@google/genai@^2.4.0` in `package.json`. `@google/genai` is unused anywhere in `src/`, `server.ts`, or `supabase/functions/`, so it is not bundled into runtime client code.
-- **Undeployed Backend Artifacts**: All SQL migrations (`supabase/migrations/*.sql`) and Edge Functions (`supabase/functions/*`) were audited and repaired locally only; **none** have been executed or deployed to live Supabase (`qpotumngfypjpaazbdgz`) during this turn.
-- **Live Supabase Verification Status**: `scripts/verify-supabase-connection.ts` reported `[BLOCKED]` because `VITE_SUPABASE_ANON_KEY` is absent from the offline sandbox environment.
+- **Undeployed Backend & Frontend Artifacts**: Environment credentials (`VITE_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ACCESS_TOKEN`, `DATABASE_URL`) and deployment CLIs are absent in this offline workspace. Neither Migration 08 (`supabase/migrations/20261210_08_master_live_security_and_consistency_repair.sql`), Edge Function updates, nor Vercel frontend builds have been pushed or executed against live project `qpotumngfypjpaazbdgz`.
+- **Live Supabase Verification Status**: Live database inspection and SQL execution remain pending manual execution in Supabase Dashboard SQL Editor / CLI.
 
 ---
 
 ## PoC Verification
 
-All 18 automated unit and security-regression assertions in `tests/finvoyageRepairs.test.ts` pass (`npx tsx --test tests/finvoyageRepairs.test.ts`):
+All automated unit, SQL-invariant, and security-regression tests pass locally:
 
-- **Exploit Blocked — Disabled Admin & Hardcoded Email Bypass**:
-  - Test `#15` (`Security Hardening: verifyUserAdminRole and Edge Functions remove hardcoded Super Admin email bypass and wildcard CORS`) confirms `verifyUserAdminRole` evaluates `public.admin_users` before `app_metadata`, rejects `is_active === false`, and does not invoke `isDesignatedSuperAdminEmail`; confirms Edge Functions forbid wildcard CORS `*` and `DESIGNATED_SUPER_ADMINS`.
-  - Test `#16` (`Security Hardening: SQL is_super_admin() rejects disabled admin_users rows without hardcoded email bypass`) verifies across all 5 SQL RBAC files that `public.is_super_admin()` rejects `coalesce(d.is_active, true) = false` and omits hardcoded email lists.
-- **Exploit Blocked — Corrupted SQL Regex & Permission Breakage**:
-  - Test `#17` executes `buildMasterSystemMigrationSql(null)` and asserts zero `'D'`/`'s+'` regex drops, `>= 20` `\D` phone regexes, `>= 8` `\s+` UTR regexes, `com.aistudio.finvoyage.bktix` CHECK constraint in Migration 03, and non-breaking `anon`-only `UPDATE` revocations on `is_blocked`/`is_deactivated` in Migration 07.
-- **Exploit Blocked — `javascript:` / `data:` APK URL Injection**:
-  - Test `#18` verifies `getAndroidDownloadUrl('javascript:alert(1)', 'app.apk') === ''` and `getAndroidDownloadUrl('data:text/html,...', 'app.apk') === ''` while preserving valid Supabase Storage `https:` download URLs.
-- **Build & Typecheck**:
-  - `compile_applet` (`vite build`): **Passed**
-  - `lint_applet` (`tsc --noEmit`): **Passed**
+- **Suite Results**:
+  - `tests/adminAuthSecurity.test.ts`, `tests/finvoyageRepairs.test.ts`, and `tests/liveRepairAndSecurity.test.ts` all pass via Node test runner (`npx tsx --test`).
+- **Exploit Scenarios Verified Locally**:
+  - **Direct Anonymous Table Exposure & Legacy Function Abuse**: Migration 08 dynamically removes `PUBLIC ALL` policies, revokes `anon` read/write privileges on PII/financial base tables and views, enables `security_invoker = true` on all six legacy views, and revokes `PUBLIC`/`anon`/`authenticated` execution on `book_seat` and `verify_and_credit_deposit`.
+  - **Disabled Admin & Hardcoded Email Bypass**: `verifyUserAdminRole`, Edge Functions, and `is_super_admin()` evaluate `admin_users` `is_active` state strictly before role claims and enforce AAL2 MFA (`hasAdminPermission` rejects `isActive: false` and `aal: 'aal1'`).
+  - **Invalid Seat / Winner Date / Download Scheme**: `validateAppSettingsInput` rejects `total_seats` `< 1` or `> 180`; `normalizeCampaignDate` rejects invalid dates such as `2026-13-01`; `getAndroidDownloadUrl` blocks `javascript:` and `data:` URLs.
+  - **Build & Typecheck**: `npm run build` (`vite build`) and `npm run lint` (`tsc --noEmit`) pass cleanly.

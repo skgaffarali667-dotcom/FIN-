@@ -1,5 +1,4 @@
 import { AuthMFAVerifyResponse, User } from '@supabase/supabase-js';
-import { OFFICIAL_WEBSITE_URL } from './finvoyageDomainHelpers';
 import { getSupabase, getSupabaseConfig, isNetworkOnline, normalizeSupabaseUrl } from './supabase';
 import {
   AdminPermissionKey,
@@ -1521,7 +1520,7 @@ export async function changeAdminPassword(newPassword: string): Promise<{
   }
 }
 
-export const CANONICAL_ADMIN_RECOVERY_URL = `${OFFICIAL_WEBSITE_URL.replace(/\/+$/, '')}/?admin_recovery=1`;
+export const CANONICAL_ADMIN_RECOVERY_URL = 'https://finvoyage.xyz/?admin_recovery=1';
 
 function isLocalDevelopmentOrigin(origin: string): boolean {
   try {
@@ -1534,7 +1533,7 @@ function isLocalDevelopmentOrigin(origin: string): boolean {
 
 /**
  * Builds the password recovery redirectTo URL.
- * - Production builds & non-local origins always use https://fin-two-lac.vercel.app/?admin_recovery=1
+ * - Production builds & non-local origins always use https://finvoyage.xyz/?admin_recovery=1
  * - Localhost / 127.0.0.1 is supported strictly for local development mode.
  */
 export function buildAdminRecoveryRedirectUrl(overrideOrigin?: string): string {
@@ -1788,11 +1787,20 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
     let sessionUser = sessionData?.session?.user;
     let callbackExchangeError: string | null = null;
 
-    if (!sessionUser && typeof window !== 'undefined' && window.location?.search) {
-      const sp = new URLSearchParams(window.location.search);
+    if (
+      !sessionUser &&
+      typeof window !== 'undefined' &&
+      (window.location?.search || window.location?.hash)
+    ) {
+      const sp = new URLSearchParams(window.location.search || '');
+      const rawHash = (window.location.hash || '').replace(/^#/, '');
+      const hp = new URLSearchParams(rawHash.includes('=') ? rawHash : '');
+
       const code = sp.get('code');
       const tokenHash = sp.get('token_hash');
-      const typeParam = (sp.get('type') || '').toLowerCase();
+      const typeParam = (sp.get('type') || hp.get('type') || '').toLowerCase();
+      const accessToken = hp.get('access_token');
+      const refreshToken = hp.get('refresh_token');
 
       if (code && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) {
         const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
@@ -1803,7 +1811,7 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
             : msg;
         }
         sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
-      } else if (tokenHash && typeParam === 'recovery') {
+      } else if (tokenHash && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) {
         const { data: verified, error: verifyErr } = await supabase.auth.verifyOtp({
           token_hash: tokenHash,
           type: 'recovery',
@@ -1812,6 +1820,22 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
           callbackExchangeError = verifyErr.message || 'Recovery token verification failed.';
         }
         sessionUser = verified?.session?.user || verified?.user || undefined;
+      } else if (
+        accessToken &&
+        refreshToken &&
+        (sp.get('admin_recovery') === '1' || typeParam === 'recovery')
+      ) {
+        const { data: hydrated, error: hydrateErr } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        });
+        if (hydrateErr) {
+          callbackExchangeError = hydrateErr.message || 'Recovery session hydration failed.';
+        }
+        sessionUser = hydrated?.session?.user || hydrated?.user || undefined;
+      } else if (accessToken && !refreshToken && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) {
+        callbackExchangeError =
+          'Incomplete password recovery token in URL. Please request a new recovery email.';
       }
     }
 

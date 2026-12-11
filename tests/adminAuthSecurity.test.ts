@@ -449,14 +449,22 @@ test('Scenario 11: Password recovery URL detection, redirect URL, and Forgot Pas
   );
 
   // Production / preview / default origins must resolve strictly to canonical production URL
-  assert.equal(buildAdminRecoveryRedirectUrl(), 'https://fin-two-lac.vercel.app/?admin_recovery=1');
+  assert.equal(buildAdminRecoveryRedirectUrl(), 'https://finvoyage.xyz/?admin_recovery=1');
+  assert.equal(
+    buildAdminRecoveryRedirectUrl('https://finvoyage.xyz'),
+    'https://finvoyage.xyz/?admin_recovery=1'
+  );
+  assert.equal(
+    buildAdminRecoveryRedirectUrl('https://www.finvoyage.xyz'),
+    'https://finvoyage.xyz/?admin_recovery=1'
+  );
   assert.equal(
     buildAdminRecoveryRedirectUrl('https://fin-two-lac.vercel.app'),
-    'https://fin-two-lac.vercel.app/?admin_recovery=1'
+    'https://finvoyage.xyz/?admin_recovery=1'
   );
   assert.equal(
     buildAdminRecoveryRedirectUrl('https://fin-preview-123.vercel.app'),
-    'https://fin-two-lac.vercel.app/?admin_recovery=1'
+    'https://finvoyage.xyz/?admin_recovery=1'
   );
   // Local dev keeps localhost / 127.0.0.1 support outside production build
   assert.equal(
@@ -468,13 +476,20 @@ test('Scenario 11: Password recovery URL detection, redirect URL, and Forgot Pas
     'http://127.0.0.1:3000/?admin_recovery=1'
   );
 
-  const implicitState = extractRecoveryCallbackState('?admin_recovery=1', '#access_token=tok&type=recovery');
+  const implicitState = extractRecoveryCallbackState(
+    '?admin_recovery=1',
+    '#access_token=tok&refresh_token=rtok&type=recovery'
+  );
   assert.equal(implicitState.isRecoveryCallback, true);
   assert.equal(implicitState.hasRecoveryError, false);
 
   const pkceState = extractRecoveryCallbackState('?admin_recovery=1&code=abc123', '');
   assert.equal(pkceState.isRecoveryCallback, true);
   assert.equal(pkceState.hasRecoveryError, false);
+
+  const otpState = extractRecoveryCallbackState('?admin_recovery=1&token_hash=thash123&type=recovery', '');
+  assert.equal(otpState.isRecoveryCallback, true);
+  assert.equal(otpState.hasRecoveryError, false);
 
   const expiredState = extractRecoveryCallbackState(
     '?admin_recovery=1',
@@ -585,7 +600,7 @@ test('Scenario 12: requestAdminPasswordReset & completeAdminPasswordRecovery enf
     const resetRes = await requestAdminPasswordReset('  OPS@Example.com  ');
     assert.equal(resetRes.success, true);
     assert.equal(recoverCalledWithEmail, 'ops@example.com');
-    assert.equal(recoverRedirectTo, 'https://fin-two-lac.vercel.app/?admin_recovery=1');
+    assert.equal(recoverRedirectTo, 'https://finvoyage.xyz/?admin_recovery=1');
 
     // Seed an active recovery session in Supabase client memory
     const sb = getSupabase()!;
@@ -762,6 +777,156 @@ test('Scenario 15: verifyRecoverySessionAdminAccess rejects non-admin recovery s
       assert.match(fnSrc, /'https:\/\/www\.finvoyage\.xyz'/, `${fnFile} must allow https://www.finvoyage.xyz`);
     }
   } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 16: Recovery callback supports implicit access_token+refresh_token, token_hash OTP, and PKCE code without fin-two-lac.vercel.app in authService', async () => {
+  const authServiceSrc = readProjectFile('src/lib/authService.ts');
+  assert.doesNotMatch(authServiceSrc, /fin-two-lac\.vercel\.app/);
+  assert.match(authServiceSrc, /https:\/\/finvoyage\.xyz\/\?admin_recovery=1/);
+
+  const adminId = '12121212-1212-4121-8121-121212121212';
+  const recoveryJwt = createFakeJwt({ sub: adminId, email: 'super@finvoyage.xyz', aal: 'aal1' });
+  const originalWindow = (globalThis as any).window;
+  let verifyOtpCalled = false;
+  let pkceExchangeCalled = false;
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.includes('/auth/v1/verify')) {
+      verifyOtpCalled = true;
+      return {
+        status: 200,
+        body: {
+          access_token: recoveryJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'otp-refresh-token',
+          user: {
+            id: adminId,
+            email: 'super@finvoyage.xyz',
+            app_metadata: {},
+            user_metadata: { full_name: 'Super Admin' },
+            factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/token') && url.includes('grant_type=pkce')) {
+      pkceExchangeCalled = true;
+      return {
+        status: 200,
+        body: {
+          access_token: recoveryJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'pkce-refresh-token',
+          user: {
+            id: adminId,
+            email: 'super@finvoyage.xyz',
+            app_metadata: {},
+            user_metadata: { full_name: 'Super Admin' },
+            factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          id: adminId,
+          email: 'super@finvoyage.xyz',
+          app_metadata: {},
+          user_metadata: { full_name: 'Super Admin' },
+          factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
+        },
+      };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties: { id: {}, identifier: {}, full_name: {}, role: {}, is_active: {}, permissions: {} },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: {
+          id: adminId,
+          identifier: 'super@finvoyage.xyz',
+          full_name: 'Super Admin',
+          role: 'super_admin',
+          is_active: true,
+          permissions: { dashboard: true },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return {
+        status: 200,
+        body: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { verifyRecoverySessionAdminAccess, signOutAdmin } = await import('../src/lib/authService');
+
+    // 1. Implicit hash access_token + refresh_token fallback when getSession() is empty
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1',
+        hash: `#access_token=${recoveryJwt}&refresh_token=implicit-refresh&type=recovery`,
+      },
+    };
+    const implicitCheck = await verifyRecoverySessionAdminAccess();
+    assert.equal(implicitCheck.valid, true);
+    assert.equal(implicitCheck.email, 'super@finvoyage.xyz');
+    assert.equal(implicitCheck.requiresMfaStepUp, true);
+
+    await signOutAdmin();
+
+    // 2. Email template token_hash OTP fallback
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1&token_hash=otp-hash-123&type=recovery',
+        hash: '',
+      },
+    };
+    const otpCheck = await verifyRecoverySessionAdminAccess();
+    assert.equal(verifyOtpCalled, true);
+    assert.equal(otpCheck.valid, true);
+    assert.equal(otpCheck.requiresMfaStepUp, true);
+
+    await signOutAdmin();
+
+    // 3. PKCE code fallback
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1&code=pkce-code-123',
+        hash: '',
+      },
+    };
+    const pkceCheck = await verifyRecoverySessionAdminAccess();
+    assert.equal(pkceExchangeCalled, true);
+    assert.equal(pkceCheck.valid, true);
+    assert.equal(pkceCheck.requiresMfaStepUp, true);
+  } finally {
+    (globalThis as any).window = originalWindow;
     await cleanup();
   }
 });

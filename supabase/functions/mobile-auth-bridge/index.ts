@@ -115,13 +115,20 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Edge Function environment variables missing.' }, 500);
   }
 
-  let body: { mobile?: string; password?: string };
+  let body: {
+    mode?: 'login' | 'signup';
+    mobile?: string;
+    password?: string;
+    full_name?: string;
+    referred_by?: string;
+  };
   try {
     body = await req.json();
   } catch {
     return jsonResponse({ error: 'Invalid JSON payload.' }, 400);
   }
 
+  const mode = body.mode === 'signup' ? 'signup' : 'login';
   const rawMobile = String(body.mobile || '').trim();
   const plainPassword = String(body.password || '');
   const cleanDigits = digitsOnly(rawMobile);
@@ -145,32 +152,72 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: `User lookup failed: ${lookupErr.message}` }, 500);
   }
 
-  const matchedUser = (candidates || []).find(row => {
+  let matchedUser = (candidates || []).find(row => {
     const rowDigits = digitsOnly(String(row.mobile || ''));
     return rowDigits.slice(-10) === last10;
   });
 
-  if (!matchedUser) {
-    return jsonResponse({ error: 'Invalid mobile number or password.' }, 401);
-  }
+  if (mode === 'signup') {
+    if (matchedUser) {
+      return jsonResponse({ error: 'An account with this mobile number already exists.' }, 409);
+    }
+    if (plainPassword.length < 6) {
+      return jsonResponse({ error: 'Password must be at least 6 characters.' }, 400);
+    }
+    const cleanName = String(body.full_name || '').trim().slice(0, 120) || 'FINVOYAGE Member';
+    const cleanReferral = String(body.referred_by || '').trim().slice(0, 64) || null;
+    const passwordHash = await bcrypt.hash(plainPassword);
 
-  if (
-    matchedUser.is_active === false ||
-    matchedUser.is_blocked === true ||
-    matchedUser.is_deactivated === true
-  ) {
-    return jsonResponse(
-      { error: 'Account is suspended or deactivated. Contact FINVOYAGE Support.' },
-      403
+    const { data: insertedUser, error: insertErr } = await serviceClient
+      .from('fundora_users')
+      .insert([
+        {
+          mobile: last10,
+          full_name: cleanName,
+          password_hash: passwordHash,
+          role: 'user',
+          wallet_balance: 0,
+          total_earning: 0,
+          is_active: true,
+          is_blocked: false,
+          is_deactivated: false,
+          account_status: 'active',
+          referred_by: cleanReferral,
+        },
+      ])
+      .select('id, mobile, full_name, password_hash, is_active, is_blocked, is_deactivated, auth_user_id, role')
+      .single();
+
+    if (insertErr || !insertedUser) {
+      return jsonResponse(
+        { error: `Account registration failed: ${insertErr?.message || 'Unable to create profile.'}` },
+        500
+      );
+    }
+    matchedUser = insertedUser;
+  } else {
+    if (!matchedUser) {
+      return jsonResponse({ error: 'Invalid mobile number or password.' }, 401);
+    }
+
+    if (
+      matchedUser.is_active === false ||
+      matchedUser.is_blocked === true ||
+      matchedUser.is_deactivated === true
+    ) {
+      return jsonResponse(
+        { error: 'Account is suspended or deactivated. Contact FINVOYAGE Support.' },
+        403
+      );
+    }
+
+    const passwordValid = await verifyStoredPassword(
+      plainPassword,
+      String(matchedUser.password_hash || '')
     );
-  }
-
-  const passwordValid = await verifyStoredPassword(
-    plainPassword,
-    String(matchedUser.password_hash || '')
-  );
-  if (!passwordValid) {
-    return jsonResponse({ error: 'Invalid mobile number or password.' }, 401);
+    if (!passwordValid) {
+      return jsonResponse({ error: 'Invalid mobile number or password.' }, 401);
+    }
   }
 
   const authEmail = `u_${last10}@auth.finvoyage.in`;

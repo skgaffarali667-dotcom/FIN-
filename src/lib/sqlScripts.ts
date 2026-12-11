@@ -165,13 +165,26 @@ AS $$
   );
 $$;
 
+-- Align legacy is_finvoyage_admin() to hardened AAL2 + admin_users RBAC
+CREATE OR REPLACE FUNCTION public.is_finvoyage_admin()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT public.is_admin();
+$$;
+
 REVOKE ALL ON FUNCTION public.is_super_admin() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.has_admin_permission(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_finvoyage_admin() FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.is_super_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.has_admin_permission(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_finvoyage_admin() TO authenticated;
 
 -- RLS on admin_users & append-only admin_activity_logs
 ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
@@ -1847,12 +1860,19 @@ BEGIN
     IF v_raw_mobile = '' THEN
       RAISE EXCEPTION 'Withdrawal % missing user_mobile for refund lookup.', p_withdrawal_id;
     END IF;
-    SELECT id, coalesce(wallet_balance, 0) AS wallet_balance, full_name, mobile
-    INTO STRICT v_user_row
-    FROM public.fundora_users
-    WHERE trim(coalesce(mobile, '')) = v_raw_mobile
-       OR (length(v_norm_mobile) >= 10 AND right(regexp_replace(trim(coalesce(mobile, '')), '\\D', '', 'g'), 10) = right(v_norm_mobile, 10))
-    FOR UPDATE;
+    BEGIN
+      SELECT id, coalesce(wallet_balance, 0) AS wallet_balance, full_name, mobile
+      INTO STRICT v_user_row
+      FROM public.fundora_users
+      WHERE trim(coalesce(mobile, '')) = v_raw_mobile
+         OR (length(v_norm_mobile) >= 10 AND right(regexp_replace(trim(coalesce(mobile, '')), '\\D', '', 'g'), 10) = right(v_norm_mobile, 10))
+      FOR UPDATE;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        RAISE EXCEPTION 'Target user with mobile (%) not found for withdrawal % refund.', v_raw_mobile, p_withdrawal_id;
+      WHEN TOO_MANY_ROWS THEN
+        RAISE EXCEPTION 'Multiple fundora_users rows share mobile (%). Resolve duplicate account before refunding withdrawal %.', v_raw_mobile, p_withdrawal_id;
+    END;
 
     IF EXISTS (
       SELECT 1 FROM public.wallet_transactions
@@ -3046,6 +3066,45 @@ CREATE POLICY "Super admin update settings" ON public.app_settings FOR ALL TO au
 -- PART 7: APK RELEASES, REALTIME BASE TABLES & POSTGREST SCHEMA RELOAD
 -- --------------------------------------------------------------------
 ${buildApkCoreSql(null)}
+
+-- Harden legacy views (security_invoker = true) & revoke unsafe anon execution of legacy functions
+DO $$
+DECLARE
+  v_view text;
+  v_fn record;
+BEGIN
+  FOREACH v_view IN ARRAY ARRAY['users', 'bookings', 'winners', 'deposits', 'withdrawals', 'settings']
+  LOOP
+    IF EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relname = v_view AND c.relkind = 'v'
+    ) THEN
+      EXECUTE format('ALTER VIEW public.%I SET (security_invoker = true);', v_view);
+      EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON public.%I FROM PUBLIC, anon, authenticated;', v_view);
+      IF v_view IN ('users', 'bookings', 'deposits', 'withdrawals') THEN
+        EXECUTE format('REVOKE SELECT ON public.%I FROM PUBLIC, anon;', v_view);
+      END IF;
+    END IF;
+  END LOOP;
+
+  FOR v_fn IN
+    SELECT p.oid::regprocedure AS sig, p.proname
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname IN ('book_seat', 'verify_and_credit_deposit', 'is_finvoyage_admin', 'rls_auto_enable', 'publish_monthly_winner')
+  LOOP
+    EXECUTE format('ALTER FUNCTION %s SET search_path = public;', v_fn.sig);
+    IF v_fn.proname IN ('book_seat', 'verify_and_credit_deposit') THEN
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated;', v_fn.sig);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role;', v_fn.sig);
+    ELSIF v_fn.proname = 'rls_auto_enable' THEN
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated;', v_fn.sig);
+    END IF;
+  END LOOP;
+END
+$$;
 
 -- Enable Supabase Realtime ONLY on existing base tables (never views)
 DO $$

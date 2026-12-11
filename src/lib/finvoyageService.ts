@@ -2126,6 +2126,10 @@ export async function publishMonthlyWinner(params: {
     );
   }
 
+  const validatedWinnerDate = params.winner_date?.trim()
+    ? normalizeCampaignDate(params.winner_date, 'Winner Date')
+    : null;
+
   const { data: rpcWinnerId, error: rpcError } = await supabase.rpc('publish_monthly_winner', {
     p_month: params.month.trim(),
     p_prize_name: params.prize_name.trim(),
@@ -2134,7 +2138,7 @@ export async function publishMonthlyWinner(params: {
     p_winner_phone: params.winner_phone.trim(),
     p_seat_number: params.seat_number ?? null,
     p_booking_id: params.booking_id ? String(params.booking_id).trim() : null,
-    p_winner_date: params.winner_date?.trim() || null,
+    p_winner_date: validatedWinnerDate,
     p_is_published: isPublished,
   });
 
