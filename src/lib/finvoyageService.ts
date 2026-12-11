@@ -4,7 +4,9 @@ import {
   buildAdminRecoveryRedirectUrl,
   extractSafeSupabaseAuthErrorDetails,
   getActiveAdminContext,
+  getSafeRecoveryRequestDiagnostics,
   hasSupabaseJwtSession,
+  logSafeRecoveryRequest,
   normalizePermissions,
   requireAdminPermission,
   requireSuperAdmin,
@@ -979,15 +981,22 @@ export async function resetSubAdminAccess(
   let note = `Permissions reset to strict baseline (all module permissions disabled) and access enabled for ${targetEmail || adminId}.`;
 
   if (options?.sendPasswordResetEmail && targetEmail && targetEmail.includes('@')) {
-    const { error: pwErr } = await supabase.auth.resetPasswordForEmail(targetEmail, {
-      redirectTo: buildAdminRecoveryRedirectUrl(),
-    });
-    if (!pwErr) {
-      passwordResetSent = true;
-      note = `Permissions reset to baseline and password recovery email dispatched to ${targetEmail}.`;
+    const redirectTo = buildAdminRecoveryRedirectUrl();
+    const diagnostics = getSafeRecoveryRequestDiagnostics(redirectTo);
+    if (!diagnostics.isCanonicalProject) {
+      note = `Permissions reset to baseline, but password reset email blocked: configured Supabase host "${diagnostics.supabaseHost || 'unknown'}" does not match canonical project "${diagnostics.supabaseProjectRef || 'qpotumngfypjpaazbdgz'}".`;
     } else {
-      const details = extractSafeSupabaseAuthErrorDetails(pwErr);
-      note = `Permissions reset to baseline, but password reset email failed (${details.status ? `HTTP ${details.status}, ` : ''}${details.name || 'AuthError'}${details.code ? `, ${details.code}` : ''}): ${details.message}`;
+      logSafeRecoveryRequest('reset_subadmin_access', diagnostics);
+      const { error: pwErr } = await supabase.auth.resetPasswordForEmail(targetEmail, {
+        redirectTo,
+      });
+      if (!pwErr) {
+        passwordResetSent = true;
+        note = `Permissions reset to baseline and password recovery email dispatched to ${targetEmail} via ${diagnostics.supabaseHost} (redirectTo: ${diagnostics.redirectTo}).`;
+      } else {
+        const details = extractSafeSupabaseAuthErrorDetails(pwErr);
+        note = `Permissions reset to baseline, but password reset email failed (${details.status ? `HTTP ${details.status}, ` : ''}${details.name || 'AuthError'}${details.code ? `, ${details.code}` : ''}): ${details.message}`;
+      }
     }
   }
 

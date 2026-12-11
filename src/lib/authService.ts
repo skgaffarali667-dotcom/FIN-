@@ -1,5 +1,14 @@
 import { AuthMFAVerifyResponse, User } from '@supabase/supabase-js';
-import { getSupabase, getSupabaseConfig, isNetworkOnline, normalizeSupabaseUrl } from './supabase';
+import {
+  CANONICAL_PROJECT_REF,
+  CANONICAL_SUPABASE_URL,
+  extractSupabaseProjectRef,
+  getSupabase,
+  getSupabaseConfig,
+  isCanonicalProductionUrl,
+  isNetworkOnline,
+  normalizeSupabaseUrl,
+} from './supabase';
 import {
   AdminPermissionKey,
   AdminPermissions,
@@ -1630,6 +1639,64 @@ export interface AdminAuthErrorDetails {
   isServerSideSmtpOrAuthError: boolean;
 }
 
+export interface RecoveryRequestDiagnostics {
+  redirectTo: string;
+  supabaseHost: string;
+  supabaseProjectRef: string;
+  isCanonicalProject: boolean;
+}
+
+/**
+ * Builds non-sensitive diagnostic metadata for recovery dispatch.
+ * Strictly strips any tokens, codes, hashes, or user identifiers from the logged URL.
+ */
+export function getSafeRecoveryRequestDiagnostics(redirectTo: string): RecoveryRequestDiagnostics {
+  const config = getSupabaseConfig();
+  const normalizedUrl = normalizeSupabaseUrl(config.url || CANONICAL_SUPABASE_URL);
+  let supabaseHost = '';
+  try {
+    supabaseHost = normalizedUrl ? new URL(normalizedUrl).hostname : '';
+  } catch {
+    supabaseHost = '';
+  }
+  const supabaseProjectRef = extractSupabaseProjectRef(normalizedUrl) || '';
+  const isCanonicalProject =
+    Boolean(normalizedUrl) && isCanonicalProductionUrl(normalizedUrl);
+
+  let safeRedirectTo = CANONICAL_ADMIN_RECOVERY_URL;
+  try {
+    const parsed = new URL(redirectTo);
+    const hasAdminRecovery = parsed.searchParams.get('admin_recovery') === '1';
+    safeRedirectTo = `${parsed.origin}${parsed.pathname}${hasAdminRecovery ? '?admin_recovery=1' : ''}`;
+  } catch {
+    safeRedirectTo = CANONICAL_ADMIN_RECOVERY_URL;
+  }
+
+  return {
+    redirectTo: safeRedirectTo,
+    supabaseHost,
+    supabaseProjectRef,
+    isCanonicalProject,
+  };
+}
+
+/**
+ * Logs only non-sensitive destination metadata (redirectTo base URL and Supabase hostname).
+ * NEVER logs emails, recovery tokens, codes, passwords, or API keys.
+ */
+export function logSafeRecoveryRequest(
+  source: 'admin_forgot_password' | 'reset_subadmin_access',
+  diagnostics: RecoveryRequestDiagnostics
+): void {
+  console.info('[FINVOYAGE Auth Recovery] Dispatching password recovery email', {
+    source,
+    redirectTo: diagnostics.redirectTo,
+    supabaseHost: diagnostics.supabaseHost,
+    supabaseProjectRef: diagnostics.supabaseProjectRef,
+    isCanonicalProject: diagnostics.isCanonicalProject,
+  });
+}
+
 /**
  * Safely extracts non-sensitive diagnostic fields from a Supabase Auth error object.
  * Never includes tokens, passwords, SMTP credentials, headers, or request payloads.
@@ -1687,6 +1754,7 @@ const inFlightPasswordResets = new Map<
     success: boolean;
     error?: string;
     errorDetails?: AdminAuthErrorDetails;
+    diagnostics?: RecoveryRequestDiagnostics;
   }>
 >();
 
@@ -1698,6 +1766,7 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
   success: boolean;
   error?: string;
   errorDetails?: AdminAuthErrorDetails;
+  diagnostics?: RecoveryRequestDiagnostics;
 }> {
   if (!isNetworkOnline()) {
     return { success: false, error: 'Offline: active Supabase connection is required.' };
@@ -1717,8 +1786,17 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
   }
 
   const promise = (async () => {
+    const redirectTo = buildAdminRecoveryRedirectUrl();
+    const diagnostics = getSafeRecoveryRequestDiagnostics(redirectTo);
     try {
-      const redirectTo = buildAdminRecoveryRedirectUrl();
+      if (!diagnostics.isCanonicalProject) {
+        return {
+          success: false,
+          error: `Supabase project mismatch: configured host "${diagnostics.supabaseHost || 'unknown'}" does not match canonical production project "${CANONICAL_PROJECT_REF}".`,
+          diagnostics,
+        };
+      }
+      logSafeRecoveryRequest('admin_forgot_password', diagnostics);
       const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
         redirectTo,
       });
@@ -1730,6 +1808,7 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
             success: false,
             error: 'Too many recovery requests. Please wait a minute before requesting another reset email.',
             errorDetails: details,
+            diagnostics,
           };
         }
         if (details.isServerSideSmtpOrAuthError) {
@@ -1737,21 +1816,24 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
             success: false,
             error: `Supabase Auth server error${details.status ? ` (HTTP ${details.status})` : ''}: ${details.message}`,
             errorDetails: details,
+            diagnostics,
           };
         }
         return {
           success: false,
           error: details.message,
           errorDetails: details,
+          diagnostics,
         };
       }
-      return { success: true };
+      return { success: true, diagnostics };
     } catch (err: unknown) {
       const details = extractSafeSupabaseAuthErrorDetails(err);
       return {
         success: false,
         error: details.message,
         errorDetails: details,
+        diagnostics,
       };
     } finally {
       inFlightPasswordResets.delete(cleanEmail);

@@ -513,11 +513,11 @@ test('Scenario 11: Password recovery URL detection, redirect URL, and Forgot Pas
   assert.match(authView, /handleResetPasswordSubmit/);
   assert.doesNotMatch(authView, /newRecoveryPassword\.trim\(/);
 
-  // Every resetPasswordForEmail call in src/ must pass redirectTo
+  // Every resetPasswordForEmail call in src/ must pass redirectTo via buildAdminRecoveryRedirectUrl()
   const finvoyageService = readProjectFile('src/lib/finvoyageService.ts');
   assert.match(
     finvoyageService,
-    /resetPasswordForEmail\(targetEmail,\s*\{\s*redirectTo:\s*buildAdminRecoveryRedirectUrl\(\)/
+    /const redirectTo = buildAdminRecoveryRedirectUrl\(\);[\s\S]*?resetPasswordForEmail\(targetEmail,\s*\{\s*redirectTo,?\s*\}\)/
   );
 });
 
@@ -927,6 +927,197 @@ test('Scenario 16: Recovery callback supports implicit access_token+refresh_toke
     assert.equal(pkceCheck.requiresMfaStepUp, true);
   } finally {
     (globalThis as any).window = originalWindow;
+    await cleanup();
+  }
+});
+
+test('Scenario 17: Every recovery call site (requestAdminPasswordReset & resetSubAdminAccess) strictly passes https://finvoyage.xyz/?admin_recovery=1, guards project ref, and logs safely', async () => {
+  const superAdminId = '99999999-9999-4999-8999-999999999999';
+  const subAdminId = '88888888-8888-4888-8888-888888888888';
+  const superAal2Jwt = createFakeJwt({
+    sub: superAdminId,
+    email: 'super@finvoyage.xyz',
+    aal: 'aal2',
+  });
+  const recoverRequests: Array<{ host: string; redirectTo: string }> = [];
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/auth/v1/recover')) {
+      const parsed = new URL(url);
+      recoverRequests.push({
+        host: parsed.hostname,
+        redirectTo: parsed.searchParams.get('redirect_to') || '',
+      });
+      return { status: 200, body: {} };
+    }
+    if (url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          id: superAdminId,
+          email: 'super@finvoyage.xyz',
+          app_metadata: {},
+          user_metadata: { full_name: 'Super Admin' },
+          factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return {
+        status: 200,
+        body: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
+      };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties: {
+                id: {},
+                identifier: {},
+                full_name: {},
+                role: {},
+                is_active: {},
+                permissions: {},
+                updated_at: {},
+              },
+            },
+            admin_activity_logs: {
+              properties: {
+                action: {},
+                module: {},
+                actor_email: {},
+                target_id: {},
+                details: {},
+                before_data: {},
+                after_data: {},
+                created_at: {},
+              },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+        return { status: 200, body: {} };
+      }
+      if (url.includes(subAdminId)) {
+        return {
+          status: 200,
+          body: {
+            id: subAdminId,
+            identifier: 'subadmin@finvoyage.xyz',
+            full_name: 'Ops Sub Admin',
+            role: 'sub_admin',
+            is_active: true,
+            permissions: { dashboard: true },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          id: superAdminId,
+          identifier: 'super@finvoyage.xyz',
+          full_name: 'Super Admin',
+          role: 'super_admin',
+          is_active: true,
+          permissions: { dashboard: true },
+        },
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  const mod = await import('node:module');
+  const assetHook =
+    typeof (mod as any).registerHooks === 'function'
+      ? (mod as any).registerHooks({
+          load(url: string, context: unknown, nextLoad: (u: string, c: unknown) => unknown) {
+            if (/\.(jpg|jpeg|png|webp|svg)$/i.test(url)) {
+              return {
+                format: 'module',
+                shortCircuit: true,
+                source: 'export default "stub-asset.jpg";',
+              };
+            }
+            return nextLoad(url, context);
+          },
+        })
+      : null;
+
+  try {
+    const {
+      getSafeRecoveryRequestDiagnostics,
+      requestAdminPasswordReset,
+      validateCurrentAdminSession,
+    } = await import('../src/lib/authService');
+    const { resetSubAdminAccess } = await import('../src/lib/finvoyageService');
+    const { getSupabase, saveSupabaseConfig } = await import('../src/lib/supabase');
+
+    // Verify safe diagnostic sanitizer never retains tokens or fragments
+    const sanitized = getSafeRecoveryRequestDiagnostics(
+      'https://finvoyage.xyz/?admin_recovery=1&token_hash=secret_hash&code=secret_code#access_token=secret_jwt'
+    );
+    assert.deepEqual(sanitized, {
+      redirectTo: 'https://finvoyage.xyz/?admin_recovery=1',
+      supabaseHost: 'qpotumngfypjpaazbdgz.supabase.co',
+      supabaseProjectRef: 'qpotumngfypjpaazbdgz',
+      isCanonicalProject: true,
+    });
+
+    // Call site 1: requestAdminPasswordReset
+    const forgotRes = await requestAdminPasswordReset('super@finvoyage.xyz');
+    assert.equal(forgotRes.success, true);
+    assert.equal(forgotRes.diagnostics?.redirectTo, 'https://finvoyage.xyz/?admin_recovery=1');
+    assert.equal(forgotRes.diagnostics?.supabaseHost, 'qpotumngfypjpaazbdgz.supabase.co');
+
+    // Call site 2: resetSubAdminAccess with sendPasswordResetEmail=true
+    const sb = getSupabase()!;
+    await sb.auth.setSession({
+      access_token: superAal2Jwt,
+      refresh_token: 'super-refresh',
+    });
+    const sessionCheck = await validateCurrentAdminSession();
+    assert.equal(sessionCheck.success, true);
+
+    const subResetRes = await resetSubAdminAccess(subAdminId, { sendPasswordResetEmail: true });
+    assert.equal(subResetRes.passwordResetSent, true);
+    assert.match(subResetRes.note, /https:\/\/finvoyage\.xyz\/\?admin_recovery=1/);
+
+    assert.equal(recoverRequests.length, 2);
+    for (const req of recoverRequests) {
+      assert.equal(req.host, 'qpotumngfypjpaazbdgz.supabase.co');
+      assert.equal(req.redirectTo, 'https://finvoyage.xyz/?admin_recovery=1');
+      assert.doesNotMatch(req.redirectTo, /fin-two-lac\.vercel\.app/);
+    }
+
+    // Verify non-canonical Supabase project override is blocked before issuing /auth/v1/recover
+    saveSupabaseConfig(
+      'https://wrongproject.supabase.co',
+      createFakeJwt({ role: 'anon', ref: 'wrongproject' })
+    );
+    const blockedRes = await requestAdminPasswordReset('super@finvoyage.xyz');
+    assert.equal(blockedRes.success, false);
+    assert.match(blockedRes.error || '', /project mismatch/i);
+    assert.equal(recoverRequests.length, 2);
+
+    // Verify no extra resetPasswordForEmail call sites exist outside authService.ts and finvoyageService.ts
+    const srcFiles = fs.readdirSync(path.join(ROOT_DIR, 'src'), { recursive: true }) as string[];
+    const callSiteFiles: string[] = [];
+    for (const rel of srcFiles) {
+      if (!rel.endsWith('.ts') && !rel.endsWith('.tsx')) continue;
+      const content = fs.readFileSync(path.join(ROOT_DIR, 'src', rel), 'utf8');
+      if (content.includes('resetPasswordForEmail')) {
+        callSiteFiles.push(rel.replace(/\\/g, '/'));
+      }
+    }
+    assert.deepEqual(callSiteFiles.sort(), ['lib/authService.ts', 'lib/finvoyageService.ts']);
+  } finally {
+    assetHook?.deregister?.();
     await cleanup();
   }
 });

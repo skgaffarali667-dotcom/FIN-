@@ -27,6 +27,7 @@ import {
   extractSafeSupabaseAuthErrorDetails,
   generateAdminRecoveryCodes,
   getOtpRateLimitState,
+  RecoveryRequestDiagnostics,
   requestAdminPasswordReset,
   signInAdmin,
   signOutAdmin,
@@ -88,6 +89,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotSuccessMessage, setForgotSuccessMessage] = useState<string | null>(null);
   const [forgotErrorDetails, setForgotErrorDetails] = useState<AdminAuthErrorDetails | null>(null);
+  const [forgotDiagnostics, setForgotDiagnostics] = useState<RecoveryRequestDiagnostics | null>(null);
   const [recoveryEmail, setRecoveryEmail] = useState('');
   const [recoverySessionValid, setRecoverySessionValid] = useState(false);
   const [recoverySessionChecking, setRecoverySessionChecking] = useState(false);
@@ -297,6 +299,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     setErrorMessage(null);
     setForgotSuccessMessage(null);
     setForgotErrorDetails(null);
+    setForgotDiagnostics(null);
     setRecoverySuccessBanner(null);
     setForgotEmail(identifier.trim());
     setStep('forgot_password');
@@ -307,6 +310,7 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     setErrorMessage(null);
     setForgotSuccessMessage(null);
     setForgotErrorDetails(null);
+    setForgotDiagnostics(null);
     setNewRecoveryPassword('');
     setConfirmRecoveryPassword('');
     setShowRecoveryPassword(false);
@@ -329,9 +333,13 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     setErrorMessage(null);
     setForgotSuccessMessage(null);
     setForgotErrorDetails(null);
+    setForgotDiagnostics(null);
 
     try {
       const res = await requestAdminPasswordReset(forgotEmail);
+      if (res.diagnostics) {
+        setForgotDiagnostics(res.diagnostics);
+      }
       if (!res.success) {
         setErrorMessage(res.error || 'Unable to send password recovery email.');
         setForgotErrorDetails(res.errorDetails || null);
@@ -886,7 +894,15 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
             {forgotSuccessMessage && (
               <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2.5 text-xs text-emerald-900">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <div className="leading-relaxed font-medium">{forgotSuccessMessage}</div>
+                <div className="space-y-1.5 leading-relaxed font-medium">
+                  <div>{forgotSuccessMessage}</div>
+                  {forgotDiagnostics && (
+                    <div className="pt-1.5 border-t border-emerald-200/80 text-[11px] font-mono text-emerald-800 space-y-0.5">
+                      <div>Supabase Host: {forgotDiagnostics.supabaseHost || 'n/a'}</div>
+                      <div>Redirect Target: {forgotDiagnostics.redirectTo}</div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -912,6 +928,18 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
                   <span className="font-semibold text-red-700 break-words">
                     {forgotErrorDetails.message}
                   </span>
+                  {forgotDiagnostics && (
+                    <>
+                      <span className="text-slate-500">host:</span>
+                      <span className="font-semibold text-slate-900 break-all">
+                        {forgotDiagnostics.supabaseHost || 'n/a'}
+                      </span>
+                      <span className="text-slate-500">redirect:</span>
+                      <span className="font-semibold text-slate-900 break-all">
+                        {forgotDiagnostics.redirectTo}
+                      </span>
+                    </>
+                  )}
                 </div>
                 {forgotErrorDetails.isServerSideSmtpOrAuthError && (
                   <p className="pt-1 text-[11px] text-amber-800 leading-relaxed border-t border-slate-200 mt-1.5">
