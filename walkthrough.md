@@ -26,15 +26,19 @@
    - `publishMonthlyWinner()` now validates optional `winner_date` strings via `normalizeCampaignDate()` before calling `publish_monthly_winner`.
    - Synced `sqlScripts.ts` (`process_fundora_withdrawal_atomic` `NO_DATA_FOUND` / `TOO_MANY_ROWS` handling, `is_finvoyage_admin()` alignment, and legacy view/function hardening) while preserving proper double-escaped regexes (`\\D`, `\\s+`).
 
-4. **Prior Verified Hardening Preserved**
+4. **Hardened Admin Recovery RLS & UUID Binding (`supabase/migrations/20261211_10_hardened_admin_recovery_rls.sql`)**
+   - Reviewed `20261211_09_admin_recovery_rls_and_uuid_alignment.sql` and created additive Migration 10 (`20261211_10_hardened_admin_recovery_rls.sql`) without modifying Migration 09.
+   - Removed the wildcard policy drop loop, revoked unnecessary client `INSERT` privileges while granting strictly `SELECT` on `public.admin_users` to `authenticated`, prevented conflicting `user_id` rows from falling back to email matching, removed the standalone `app_metadata` claim bypass from `is_super_admin()`, and preserved AAL2 MFA enforcement plus Super Admin `UPDATE`/`DELETE` policies.
+
+5. **Prior Verified Hardening Preserved**
    - Removed hardcoded Super Admin email bypasses from `verifyUserAdminRole()`, Edge Functions (`create-admin-user`, `manage-admin-mfa`, `send-fcm-broadcast`), and SQL RBAC helpers (`is_super_admin()` requires AAL2 MFA and blocks `is_active = false`).
-   - Replaced wildcard CORS (`*`) on admin Edge Functions with explicit origin allowlists including `https://fin-two-lac.vercel.app`.
+   - Replaced wildcard CORS (`*`) on admin Edge Functions with explicit origin allowlists including `https://finvoyage.xyz` and `https://fin-two-lac.vercel.app`.
    - Preserved `getAndroidDownloadUrl()` `https:` / `http:` scheme filtering against `javascript:` and `data:` payloads.
 
 ## 2. Residual Risks & External Dependencies
 
 - **Unpatched Transitive Advisory (`bun audit`)**: `ws@8.22.1` (High DoS advisory `GHSA-37g9-w4hg-h9qr`) via `@google/genai@^2.4.0` in `package.json`. `@google/genai` is unused anywhere in `src/`, `server.ts`, or `supabase/functions/`, so it is not bundled into runtime client code.
-- **Undeployed Backend & Frontend Artifacts**: Environment credentials (`VITE_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ACCESS_TOKEN`, `DATABASE_URL`) and deployment CLIs are absent in this offline workspace. Neither Migration 08 (`supabase/migrations/20261210_08_master_live_security_and_consistency_repair.sql`), Edge Function updates, nor Vercel frontend builds have been pushed or executed against live project `qpotumngfypjpaazbdgz`.
+- **Undeployed Backend & Frontend Artifacts**: Environment credentials (`VITE_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ACCESS_TOKEN`, `DATABASE_URL`) and deployment CLIs are absent in this offline workspace. Neither Migration 08/10, Edge Function updates, nor Vercel frontend builds have been pushed or executed against live project `qpotumngfypjpaazbdgz`.
 - **Live Supabase Verification Status**: Live database inspection and SQL execution remain pending manual execution in Supabase Dashboard SQL Editor / CLI.
 
 ---
@@ -44,8 +48,9 @@
 All automated unit, SQL-invariant, and security-regression tests pass locally:
 
 - **Suite Results**:
-  - `tests/adminAuthSecurity.test.ts`, `tests/finvoyageRepairs.test.ts`, and `tests/liveRepairAndSecurity.test.ts` all pass via Node test runner (`npx tsx --test`).
+  - `tests/adminAuthSecurity.test.ts`, `tests/finvoyageRepairs.test.ts`, and `tests/liveRepairAndSecurity.test.ts`: **42/42 passing** via Node test runner (`npx tsx --test`).
 - **Exploit Scenarios Verified Locally**:
+  - **Conflicting `user_id` Email Bypass & `app_metadata` Super Admin Bypass**: Static verification in Scenario 19 confirms `20261211_10_hardened_admin_recovery_rls.sql` rejects standalone `app_metadata` bypasses, permits email/`id` fallback strictly when `user_id IS NULL`, revokes `INSERT`, grants only `SELECT` to `authenticated`, never drops policies indiscriminately, and keeps AAL2 MFA required.
   - **Direct Anonymous Table Exposure & Legacy Function Abuse**: Migration 08 dynamically removes `PUBLIC ALL` policies, revokes `anon` read/write privileges on PII/financial base tables and views, enables `security_invoker = true` on all six legacy views, and revokes `PUBLIC`/`anon`/`authenticated` execution on `book_seat` and `verify_and_credit_deposit`.
   - **Disabled Admin & Hardcoded Email Bypass**: `verifyUserAdminRole`, Edge Functions, and `is_super_admin()` evaluate `admin_users` `is_active` state strictly before role claims and enforce AAL2 MFA (`hasAdminPermission` rejects `isActive: false` and `aal: 'aal1'`).
   - **Invalid Seat / Winner Date / Download Scheme**: `validateAppSettingsInput` rejects `total_seats` `< 1` or `> 180`; `normalizeCampaignDate` rejects invalid dates such as `2026-13-01`; `getAndroidDownloadUrl` blocks `javascript:` and `data:` URLs.

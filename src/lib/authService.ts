@@ -302,10 +302,7 @@ export async function requireAuthenticatedAdminAal2(): Promise<{
 
 const VALID_ADMIN_DB_ROLES = new Set([
   'super_admin',
-  'superadmin',
   'admin',
-  'sub_admin',
-  'subadmin',
 ]);
 
 function selectBestMatchingAdminRow(
@@ -489,8 +486,7 @@ export async function verifyUserAdminRole(user: User): Promise<{
               };
             }
 
-            const role: AdminRole =
-              rawRole === 'super_admin' || rawRole === 'superadmin' ? 'super_admin' : 'admin';
+            const role: AdminRole = rawRole === 'super_admin' ? 'super_admin' : 'admin';
 
             return {
               isAdmin: true,

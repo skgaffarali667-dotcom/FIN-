@@ -1015,7 +1015,7 @@ test('Scenario 17: Every recovery call site (requestAdminPasswordReset & resetSu
             id: subAdminId,
             identifier: 'subadmin@finvoyage.xyz',
             full_name: 'Ops Sub Admin',
-            role: 'sub_admin',
+            role: 'admin',
             is_active: true,
             permissions: { dashboard: true },
           },
@@ -1456,3 +1456,139 @@ test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token,
     await cleanup();
   }
 });
+
+test('Scenario 19: Migration 10 enforces least-privilege grants, strict UUID binding, DB-backed super_admin, AAL2 MFA, and non-destructive SQL', () => {
+  const mig10Src = readProjectFile('supabase/migrations/20261211_10_hardened_admin_recovery_rls.sql');
+  const executableSql = mig10Src.replace(/--.*$/gm, '');
+
+  // 1. Non-destructive guarantee: zero DROP TABLE / DROP SCHEMA / TRUNCATE / DELETE data mutations
+  assert.doesNotMatch(executableSql, /\bDROP\s+TABLE\b/i);
+  assert.doesNotMatch(executableSql, /\bDROP\s+SCHEMA\b/i);
+  assert.doesNotMatch(executableSql, /\bTRUNCATE\s+/i);
+  assert.doesNotMatch(executableSql, /\bDELETE\s+FROM\s+public\./i);
+
+  // 2. Never drops all existing RLS policies indiscriminately
+  assert.doesNotMatch(executableSql, /FOR\s+v_pol\s+IN/i);
+  assert.doesNotMatch(executableSql, /EXECUTE\s+format\('DROP POLICY/i);
+
+  // 3. Least-privilege grants: SELECT only granted to authenticated; INSERT explicitly revoked; never grants INSERT/UPDATE/DELETE
+  assert.match(executableSql, /GRANT\s+SELECT\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
+  assert.match(executableSql, /REVOKE\s+INSERT,\s*TRUNCATE,\s*TRIGGER,\s*REFERENCES\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+authenticated;/i);
+  assert.doesNotMatch(executableSql, /GRANT\s+(?:ALL|INSERT|UPDATE|DELETE)\b[\s\S]*?ON\s+TABLE\s+public\.admin_users/i);
+
+  // 4. Never authorizes super_admin solely from app_metadata claim
+  assert.doesNotMatch(executableSql, /app_metadata/i);
+
+  // 5. Strict UUID binding: email/id matching only permitted when user_id IS NULL
+  assert.match(executableSql, /\(a\.user_id IS NOT NULL AND a\.user_id = auth\.uid\(\)\)/);
+  assert.match(executableSql, /a\.user_id IS NULL\s+AND\s+\(/);
+  assert.match(executableSql, /\(user_id IS NOT NULL AND user_id = auth\.uid\(\)\)/);
+  assert.match(executableSql, /user_id IS NULL\s+AND\s+\(/);
+
+  // 6. Preserves AAL2 MFA enforcement on privileged helpers & active-only recovery SELECT
+  assert.match(executableSql, /coalesce\(auth\.jwt\(\) ->> 'aal', ''\) = 'aal2'/);
+  assert.match(executableSql, /coalesce\(is_active, true\) = true/);
+
+  // 7. Preserves Super Admin update/delete management if policy was missing
+  assert.match(executableSql, /Super admin update admins/);
+  assert.match(executableSql, /Super admin delete admins/);
+});
+
+test('Scenario 20: Migration 11 enforces explicit least-privilege grants, operation-specific RLS, and strict (super_admin, admin) RBAC parity', async () => {
+  const mig11Src = readProjectFile('supabase/migrations/20261211_11_final_admin_users_rbac_and_privileges.sql');
+  const executableSql = mig11Src.replace(/--.*$/gm, '');
+
+  // 1. Non-destructive & surgical policy updates (no wildcard policy loops or table drops)
+  assert.doesNotMatch(executableSql, /\bDROP\s+TABLE\b/i);
+  assert.doesNotMatch(executableSql, /\bDROP\s+SCHEMA\b/i);
+  assert.doesNotMatch(executableSql, /\bTRUNCATE\s+/i);
+  assert.doesNotMatch(executableSql, /\bDELETE\s+FROM\s+public\./i);
+  assert.doesNotMatch(executableSql, /FOR\s+v_pol\s+IN/i);
+  assert.doesNotMatch(executableSql, /EXECUTE\s+format\('DROP POLICY/i);
+
+  // 2. Explicit least-privilege table grant matrix on public.admin_users
+  assert.match(executableSql, /REVOKE\s+ALL\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon;/i);
+  assert.match(executableSql, /REVOKE\s+INSERT,\s*TRUNCATE,\s*TRIGGER,\s*REFERENCES\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+authenticated;/i);
+  assert.match(executableSql, /GRANT\s+SELECT,\s*UPDATE,\s*DELETE\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
+  assert.doesNotMatch(executableSql, /GRANT\s+(?:ALL|INSERT)\b[\s\S]*?ON\s+TABLE\s+public\.admin_users/i);
+
+  // 3. Replaces FOR ALL "Super admin manage all admins" with operation-specific SELECT / UPDATE / DELETE policies (zero FOR INSERT)
+  assert.match(executableSql, /DROP\s+POLICY\s+IF\s+EXISTS\s+"Super admin manage all admins"\s+ON\s+public\.admin_users;/i);
+  assert.doesNotMatch(executableSql, /CREATE\s+POLICY[\s\S]*?\bFOR\s+ALL\b/i);
+  assert.doesNotMatch(executableSql, /CREATE\s+POLICY[\s\S]*?\bFOR\s+INSERT\b/i);
+  assert.match(executableSql, /CREATE\s+POLICY\s+"Admins read own or all if super admin"\s+ON\s+public\.admin_users\s+FOR\s+SELECT/i);
+  assert.match(executableSql, /CREATE\s+POLICY\s+"Super admin update admins"\s+ON\s+public\.admin_users\s+FOR\s+UPDATE/i);
+  assert.match(executableSql, /CREATE\s+POLICY\s+"Super admin delete admins"\s+ON\s+public\.admin_users\s+FOR\s+DELETE/i);
+
+  // 4. Role consistency: strictly 'super_admin' and 'admin' (no unsupported legacy aliases)
+  assert.doesNotMatch(mig11Src, /\b(?:sub_admin|subadmin|superadmin)\b/i);
+  assert.match(executableSql, /lower\(trim\(coalesce\(a\.role,\s*''\)\)\)\s*=\s*'super_admin'/i);
+  assert.match(executableSql, /lower\(trim\(coalesce\(a\.role,\s*''\)\)\)\s+IN\s+\('super_admin',\s*'admin'\)/i);
+
+  // 5. Security invariants: AAL2 MFA, active-only fail-closed check, strict UUID binding, zero app_metadata bypass
+  assert.doesNotMatch(executableSql, /app_metadata/i);
+  assert.match(executableSql, /coalesce\(auth\.jwt\(\) ->> 'aal', ''\) = 'aal2'/);
+  assert.match(executableSql, /\(a\.user_id IS NOT NULL AND a\.user_id = auth\.uid\(\)\)/);
+  assert.match(executableSql, /a\.user_id IS NULL\s+AND\s+\(/);
+
+  // 6. Frontend & Edge Function parity: no unsupported role strings in authService or Edge Functions
+  const authServiceSrc = readProjectFile('src/lib/authService.ts');
+  const validRolesMatch = authServiceSrc.match(/const\s+VALID_ADMIN_DB_ROLES\s*=\s*new\s+Set\(\[[\s\S]*?\]\);/);
+  assert.ok(validRolesMatch);
+  assert.doesNotMatch(validRolesMatch[0], /\b(?:sub_admin|subadmin|superadmin)\b/i);
+  for (const fnFile of [
+    'supabase/functions/create-admin-user/index.ts',
+    'supabase/functions/manage-admin-mfa/index.ts',
+    'supabase/functions/send-fcm-broadcast/index.ts',
+  ]) {
+    const fnSrc = readProjectFile(fnFile);
+    assert.doesNotMatch(fnSrc, /['"](?:sub_admin|subadmin|superadmin)['"]/i, `${fnFile} must not accept unsupported DB role aliases`);
+  }
+
+  // 7. Runtime verification: verifyUserAdminRole rejects unsupported 'sub_admin' DB role while accepting 'admin'
+  const userId = 'eeeeeeee-1111-4eee-8eee-eeeeeeeeeeee';
+  let mockedDbRole = 'sub_admin';
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: { definitions: { admin_users: { properties: { id: {}, user_id: {}, identifier: {}, role: {}, is_active: {}, permissions: {} } } } },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: [
+          {
+            id: userId,
+            user_id: userId,
+            identifier: 'ops@finvoyage.xyz',
+            full_name: 'Ops Admin',
+            role: mockedDbRole,
+            is_active: true,
+            permissions: { dashboard: true, bookings: true },
+          },
+        ],
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { verifyUserAdminRole } = await import('../src/lib/authService');
+    const mockUser = { id: userId, email: 'ops@finvoyage.xyz', app_metadata: {}, user_metadata: {} } as any;
+
+    mockedDbRole = 'sub_admin';
+    const rejected = await verifyUserAdminRole(mockUser);
+    assert.equal(rejected.isAdmin, false);
+    assert.equal(rejected.deniedCode, 'not_authorized');
+
+    mockedDbRole = 'admin';
+    const accepted = await verifyUserAdminRole(mockUser);
+    assert.equal(accepted.isAdmin, true);
+    assert.equal(accepted.role, 'admin');
+  } finally {
+    await cleanup();
+  }
+});
+
