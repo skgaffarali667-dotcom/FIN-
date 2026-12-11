@@ -157,30 +157,38 @@ Deno.serve(async (req: Request) => {
   }
 
   const callerEmail = (callerData.user.email || '').toLowerCase().trim();
+  const callerEmailVerified = Boolean(
+    callerData.user.email_confirmed_at || callerData.user.confirmed_at
+  );
+  if (!callerEmail || !callerEmailVerified) {
+    return jsonResponse(
+      { error: 'Forbidden: Verified Supabase Auth email identity is required.' },
+      403
+    );
+  }
+
   const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
-  // Verify caller is an active Super Admin (no hardcoded email bypass; disabled DB rows are always rejected)
+  // Verify caller is an active Super Admin strictly linked by id = auth.uid() (no email-only or app_metadata bypass)
   let isSuperAdmin = false;
   let explicitlyDisabled = false;
 
-  if (callerEmail) {
-    const { data: callerAdminRow } = await serviceClient
-      .from('admin_users')
-      .select('role, is_active')
-      .ilike('identifier', callerEmail)
-      .maybeSingle();
+  const { data: callerAdminRow } = await serviceClient
+    .from('admin_users')
+    .select('id, identifier, role, is_active')
+    .eq('id', callerData.user.id)
+    .maybeSingle();
 
-    if (callerAdminRow) {
-      if (callerAdminRow.is_active === false) {
-        explicitlyDisabled = true;
-      } else if (String(callerAdminRow.role || '').toLowerCase() === 'super_admin') {
-        isSuperAdmin = true;
-      }
+  if (callerAdminRow) {
+    const rowIdentifier = String(callerAdminRow.identifier || '').toLowerCase().trim();
+    if (callerAdminRow.is_active === false) {
+      explicitlyDisabled = true;
+    } else if (
+      rowIdentifier === callerEmail &&
+      String(callerAdminRow.role || '').toLowerCase() === 'super_admin'
+    ) {
+      isSuperAdmin = true;
     }
-  }
-
-  if (!explicitlyDisabled && !isSuperAdmin && callerData.user.app_metadata?.role === 'super_admin') {
-    isSuperAdmin = true;
   }
 
   if (!isSuperAdmin || explicitlyDisabled) {
@@ -324,6 +332,29 @@ Deno.serve(async (req: Request) => {
     }
   };
 
+  // Link public.admin_users.id directly to auth.users.id::text (verified live schema has no user_id column)
+  const { data: conflictingIdRow, error: conflictingIdErr } = await serviceClient
+    .from('admin_users')
+    .select('id, identifier')
+    .eq('id', authUserId)
+    .maybeSingle();
+
+  if (conflictingIdErr) {
+    await rollbackAuthIfCreated();
+    return jsonResponse(
+      { error: `Failed checking admin primary key link: ${conflictingIdErr.message}` },
+      500
+    );
+  }
+
+  if (conflictingIdRow) {
+    await rollbackAuthIfCreated();
+    return jsonResponse(
+      { error: `Admin record for auth user "${authUserId}" already exists in public.admin_users.` },
+      409
+    );
+  }
+
   // Every omitted permission explicitly defaults to false for Sub-Admins
   const normalizedPermissions =
     requestedRole === 'super_admin'
@@ -331,14 +362,12 @@ Deno.serve(async (req: Request) => {
       : buildExplicitSubAdminPermissions(payload.permissions);
 
   const nowIso = new Date().toISOString();
-  const rowId = crypto.randomUUID();
 
   const insertPayload: Record<string, unknown> = {
-    id: rowId,
+    id: authUserId,
     identifier: cleanEmail,
-    user_id: authUserId,
     full_name: fullName,
-    password_hash: 'supabase_auth_managed',
+    password_has: 'supabase_auth_managed',
     role: requestedRole,
     is_active: true,
     permissions: normalizedPermissions,
@@ -348,22 +377,11 @@ Deno.serve(async (req: Request) => {
   };
 
   try {
-    let { data: insertedRow, error: insertErr } = await serviceClient
+    const { data: insertedRow, error: insertErr } = await serviceClient
       .from('admin_users')
       .insert([insertPayload])
-      .select()
+      .select('id, identifier, full_name, role, permissions, is_active, created_by, created_at, updated_at')
       .single();
-
-    if (insertErr && insertErr.message?.includes('user_id')) {
-      delete insertPayload.user_id;
-      const retry = await serviceClient
-        .from('admin_users')
-        .insert([insertPayload])
-        .select()
-        .single();
-      insertedRow = retry.data;
-      insertErr = retry.error;
-    }
 
     if (insertErr || !insertedRow) {
       await rollbackAuthIfCreated();
@@ -373,7 +391,8 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const { password_hash: _omitted, ...safeAdminRow } = insertedRow as Record<string, unknown>;
+    const { password_has: _p1, password_hash: _p2, ...safeAdminRow } =
+      insertedRow as Record<string, unknown>;
 
     return jsonResponse({
       admin: safeAdminRow,

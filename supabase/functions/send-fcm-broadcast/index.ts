@@ -172,34 +172,39 @@ Deno.serve(async (req: Request) => {
   }
 
   const callerEmail = (callerData.user.email || '').toLowerCase().trim();
+  const callerEmailVerified = Boolean(
+    callerData.user.email_confirmed_at || callerData.user.confirmed_at
+  );
+  if (!callerEmail || !callerEmailVerified) {
+    return jsonResponse(
+      { error: 'Forbidden: Verified Supabase Auth email identity is required.' },
+      403
+    );
+  }
+
   const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
-  // Verify caller has notifications permission or active Super Admin privileges (no hardcoded email bypass)
+  // Verify caller strictly by id = auth.uid() + identifier match + active notifications/super_admin privilege
   let authorized = false;
   let explicitlyDisabled = false;
 
-  if (callerEmail) {
-    const { data: adminRow } = await serviceClient
-      .from('admin_users')
-      .select('role, is_active, permissions')
-      .ilike('identifier', callerEmail)
-      .maybeSingle();
+  const { data: adminRow } = await serviceClient
+    .from('admin_users')
+    .select('id, identifier, role, is_active, permissions')
+    .eq('id', callerData.user.id)
+    .maybeSingle();
 
-    if (adminRow) {
-      if (adminRow.is_active === false) {
-        explicitlyDisabled = true;
-      } else {
-        const isSuper = String(adminRow.role || '').toLowerCase() === 'super_admin';
-        const perms = (adminRow.permissions || {}) as Record<string, boolean>;
-        if (isSuper || perms.notifications === true) {
-          authorized = true;
-        }
+  if (adminRow) {
+    const rowIdentifier = String(adminRow.identifier || '').toLowerCase().trim();
+    if (adminRow.is_active === false) {
+      explicitlyDisabled = true;
+    } else if (rowIdentifier === callerEmail) {
+      const isSuper = String(adminRow.role || '').toLowerCase() === 'super_admin';
+      const perms = (adminRow.permissions || {}) as Record<string, boolean>;
+      if (isSuper || perms.notifications === true) {
+        authorized = true;
       }
     }
-  }
-
-  if (!explicitlyDisabled && !authorized && callerData.user.app_metadata?.role === 'super_admin') {
-    authorized = true;
   }
 
   if (!authorized || explicitlyDisabled) {

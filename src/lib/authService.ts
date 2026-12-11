@@ -305,43 +305,64 @@ const VALID_ADMIN_DB_ROLES = new Set([
   'admin',
 ]);
 
+function isExplicitlyUnverifiedAuthUser(user: User): boolean {
+  const userAny = user as unknown as Record<string, any>;
+  if (!userAny.email_confirmed_at && !userAny.confirmed_at) {
+    return true;
+  }
+  if (user.user_metadata && user.user_metadata.email_verified === false) {
+    return true;
+  }
+  if (user.app_metadata && user.app_metadata.email_verified === false) {
+    return true;
+  }
+  return false;
+}
+
 function selectBestMatchingAdminRow(
   rows: Record<string, any>[],
   userId: string,
   emailLower: string
-): { row: Record<string, any> | null; uuidMismatch: boolean } {
-  if (rows.length === 0) return { row: null, uuidMismatch: false };
+): { row: Record<string, any> | null; identityMismatch: boolean } {
+  if (rows.length === 0) return { row: null, identityMismatch: false };
 
-  const uidLower = (userId || '').toLowerCase();
-  const exactUuidMatch = rows.find(
-    r =>
-      (r.user_id && String(r.user_id).toLowerCase() === uidLower) ||
-      (r.id && String(r.id).toLowerCase() === uidLower)
+  const uidLower = (userId || '').toLowerCase().trim();
+  if (!uidLower) return { row: null, identityMismatch: false };
+
+  const conflictingEmailRow = rows.find(r => {
+    const rowId = String(r.id || '').toLowerCase().trim();
+    const rowIdentifier = String(r.identifier || '').toLowerCase().trim();
+    return Boolean(emailLower && rowIdentifier === emailLower && rowId && rowId !== uidLower);
+  });
+
+  if (conflictingEmailRow) {
+    return { row: conflictingEmailRow, identityMismatch: true };
+  }
+
+  const exactIdMatch = rows.find(
+    r => r.id && String(r.id).toLowerCase().trim() === uidLower
   );
-  if (exactUuidMatch) {
-    return { row: exactUuidMatch, uuidMismatch: false };
+
+  if (!exactIdMatch) {
+    const anyEmailRow = rows.find(
+      r => r.identifier && String(r.identifier).toLowerCase().trim() === emailLower
+    );
+    return { row: anyEmailRow || null, identityMismatch: Boolean(anyEmailRow) };
   }
 
-  const emailMatch = rows.find(
-    r =>
-      (r.identifier && String(r.identifier).toLowerCase().trim() === emailLower) ||
-      (r.email && String(r.email).toLowerCase().trim() === emailLower)
-  );
-  if (!emailMatch) {
-    return { row: null, uuidMismatch: false };
+  const matchedIdentifier = String(exactIdMatch.identifier || '').toLowerCase().trim();
+  if (emailLower && matchedIdentifier && matchedIdentifier !== emailLower) {
+    return { row: exactIdMatch, identityMismatch: true };
   }
 
-  if (emailMatch.user_id && uidLower && String(emailMatch.user_id).toLowerCase() !== uidLower) {
-    return { row: emailMatch, uuidMismatch: true };
-  }
-
-  return { row: emailMatch, uuidMismatch: false };
+  return { row: exactIdMatch, identityMismatch: false };
 }
 
 /**
  * Verifies if an authenticated Supabase user possesses the Super Admin or Admin role
- * and loads their granular permission map. Never creates an admin account automatically.
- * Never depends on fundora_users.
+ * against the verified live public.admin_users table (id = auth.users.id::text).
+ * Never assumes user_id or password_hash columns, never trusts email-only matches,
+ * never trusts app_metadata alone, and never depends on fundora_users.
  */
 export async function verifyUserAdminRole(user: User): Promise<{
   isAdmin: boolean;
@@ -357,165 +378,20 @@ export async function verifyUserAdminRole(user: User): Promise<{
   const displayName =
     String(user.user_metadata?.full_name || user.email?.split('@')[0] || 'Administrator');
 
-  const supabase = getSupabase();
-  const exposedSchema = await getExposedSchemaForAuth();
-  let adminLookupError: string | null = null;
-  let adminTableReachable = false;
-
-  // 1. Authoritative public.admin_users check FIRST (enforces UUID binding, is_active & granular permissions).
-  // Never skip admin_users solely because OpenAPI introspection omitted it (e.g. anon vs authenticated cache).
-  if (supabase) {
-    try {
-      const adminCols = exposedSchema?.get('admin_users') || [];
-      const hasCol = (col: string) =>
-        adminCols.length === 0 ? col !== 'email' : adminCols.includes(col);
-
-      const selectCols = ['id', 'user_id', 'identifier', 'email', 'full_name', 'role', 'is_active', 'permissions'].filter(
-        c => (adminCols.length === 0 ? c !== 'email' : adminCols.includes(c))
-      );
-
-      const sanitizedEmail = emailLower.replace(/[,()]/g, '');
-      const sanitizedUid = (user.id || '').replace(/[,()]/g, '');
-      const filters: string[] = [];
-      if (sanitizedUid) {
-        if (hasCol('id')) filters.push(`id.eq.${sanitizedUid}`);
-        if (hasCol('user_id')) filters.push(`user_id.eq.${sanitizedUid}`);
-      }
-      if (sanitizedEmail) {
-        if (hasCol('identifier')) filters.push(`identifier.ilike.${sanitizedEmail}`);
-        if (adminCols.includes('email')) filters.push(`email.ilike.${sanitizedEmail}`);
-      }
-
-      if (filters.length > 0 && selectCols.length > 0) {
-        const primaryRes = await supabase
-          .from('admin_users')
-          .select(selectCols.join(', '))
-          .or(filters.join(','))
-          .limit(5);
-
-        let adminRows: Record<string, any>[] = Array.isArray(primaryRes.data)
-          ? (primaryRes.data as Record<string, any>[])
-          : primaryRes.data
-            ? [primaryRes.data as Record<string, any>]
-            : [];
-        let adminErr = primaryRes.error;
-
-        // Fallback when OpenAPI introspection wasn't exposed and optional columns differ
-        if (
-          adminErr &&
-          adminCols.length === 0 &&
-          /column .* does not exist/i.test(adminErr.message || '')
-        ) {
-          const fallbackFilters: string[] = [];
-          if (sanitizedUid) fallbackFilters.push(`id.eq.${sanitizedUid}`);
-          if (sanitizedEmail) fallbackFilters.push(`identifier.ilike.${sanitizedEmail}`);
-          if (fallbackFilters.length > 0) {
-            const retry = await supabase
-              .from('admin_users')
-              .select('id, identifier, full_name, role, is_active, permissions')
-              .or(fallbackFilters.join(','))
-              .limit(5);
-            adminRows = Array.isArray(retry.data)
-              ? (retry.data as Record<string, any>[])
-              : retry.data
-                ? [retry.data as Record<string, any>]
-                : [];
-            adminErr = retry.error;
-          }
-        }
-
-        if (adminErr) {
-          const code = (adminErr as { code?: string }).code || '';
-          const msg = adminErr.message || 'Database error';
-          const isMissingTable =
-            code === '42P01' ||
-            code === 'PGRST205' ||
-            /does not exist|schema cache/i.test(msg);
-          if (!isMissingTable) {
-            adminLookupError = msg;
-          }
-        } else {
-          adminTableReachable = true;
-          const { row: adminRow, uuidMismatch } = selectBestMatchingAdminRow(
-            adminRows,
-            user.id,
-            emailLower
-          );
-
-          if (uuidMismatch) {
-            return {
-              isAdmin: false,
-              role: 'admin',
-              permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
-              isActive: false,
-              fullName: String(adminRow?.full_name || displayName),
-              roleSource: 'public.admin_users',
-              deniedCode: 'not_authorized',
-              deniedReason:
-                'Access Denied: Authenticated Supabase user UUID does not match the authorized Admin record.',
-            };
-          }
-
-          if (adminRow) {
-            const rowAny = adminRow as Record<string, any>;
-            if (rowAny.is_active === false) {
-              return {
-                isAdmin: false,
-                role: 'admin',
-                permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
-                isActive: false,
-                fullName: String(rowAny.full_name || displayName),
-                roleSource: 'public.admin_users',
-                deniedCode: 'inactive',
-                deniedReason: 'This Admin account is inactive or disabled. Contact a Super Admin.',
-              };
-            }
-
-            const rawRole = String(rowAny.role || '').toLowerCase().trim();
-            if (!VALID_ADMIN_DB_ROLES.has(rawRole)) {
-              return {
-                isAdmin: false,
-                role: 'admin',
-                permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
-                isActive: false,
-                fullName: String(rowAny.full_name || displayName),
-                roleSource: 'public.admin_users',
-                deniedCode: 'not_authorized',
-                deniedReason:
-                  'Access Denied: Admin record does not have an authorized admin role.',
-              };
-            }
-
-            const role: AdminRole = rawRole === 'super_admin' ? 'super_admin' : 'admin';
-
-            return {
-              isAdmin: true,
-              role,
-              permissions: normalizePermissions(rowAny.permissions, role),
-              isActive: true,
-              fullName: String(rowAny.full_name || displayName),
-              roleSource: 'public.admin_users',
-            };
-          }
-        }
-      }
-    } catch (err: unknown) {
-      adminLookupError = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  // 2. Trusted server-set app_metadata super_admin claim (only when not disabled or UUID-mismatched in admin_users)
-  if (user.app_metadata?.role === 'super_admin') {
+  if (!user.id || isExplicitlyUnverifiedAuthUser(user)) {
     return {
-      isAdmin: true,
-      role: 'super_admin',
-      permissions: { ...FULL_ADMIN_PERMISSIONS },
-      isActive: true,
+      isAdmin: false,
+      role: 'admin',
+      permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+      isActive: false,
       fullName: displayName,
-      roleSource: 'auth.app_metadata(super_admin)',
+      deniedCode: 'not_authorized',
+      deniedReason:
+        'Access Denied: Supabase Auth identity or email verification could not be confirmed.',
     };
   }
 
+  const supabase = getSupabase();
   if (!supabase) {
     return {
       isAdmin: false,
@@ -528,34 +404,120 @@ export async function verifyUserAdminRole(user: User): Promise<{
     };
   }
 
-  // 3. Optional user_roles table check (never grants permissions if deactivated in admin_users)
-  if (!exposedSchema || exposedSchema.has('user_roles')) {
-    try {
-      const { data: roleRow, error: roleErr } = await supabase
-        .from('user_roles')
-        .select('role')
-        .eq('user_id', user.id)
-        .in('role', ['admin', 'super_admin'])
-        .limit(1)
-        .maybeSingle();
+  const exposedSchema = await getExposedSchemaForAuth();
+  let adminLookupError: string | null = null;
+  let adminTableReachable = false;
 
-      if (!roleErr && roleRow) {
-        const role: AdminRole = roleRow.role === 'super_admin' ? 'super_admin' : 'admin';
-        return {
-          isAdmin: true,
-          role,
-          permissions:
-            role === 'super_admin'
-              ? { ...FULL_ADMIN_PERMISSIONS }
-              : { ...DEFAULT_SUBADMIN_PERMISSIONS },
-          isActive: true,
-          fullName: displayName,
-          roleSource: 'public.user_roles',
-        };
-      }
-    } catch {
-      // Safe to continue
+  // Authoritative public.admin_users check against verified live columns only (no user_id, no password_has)
+  try {
+    const adminCols = exposedSchema?.get('admin_users') || [];
+    const safeLiveCols = ['id', 'identifier', 'full_name', 'role', 'is_active', 'permissions'];
+    const selectCols =
+      adminCols.length > 0
+        ? safeLiveCols.filter(c => adminCols.includes(c))
+        : safeLiveCols;
+
+    const sanitizedEmail = emailLower.replace(/[,()]/g, '');
+    const sanitizedUid = (user.id || '').replace(/[,()]/g, '');
+    const filters: string[] = [];
+    if (sanitizedUid) {
+      filters.push(`id.eq.${sanitizedUid}`);
     }
+    if (sanitizedEmail) {
+      filters.push(`identifier.ilike.${sanitizedEmail}`);
+    }
+
+    if (filters.length > 0 && selectCols.length > 0) {
+      const primaryRes = await supabase
+        .from('admin_users')
+        .select(selectCols.join(', '))
+        .or(filters.join(','))
+        .limit(5);
+
+      const adminRows: Record<string, any>[] = Array.isArray(primaryRes.data)
+        ? (primaryRes.data as Record<string, any>[])
+        : primaryRes.data
+          ? [primaryRes.data as Record<string, any>]
+          : [];
+      const adminErr = primaryRes.error;
+
+      if (adminErr) {
+        const code = (adminErr as { code?: string }).code || '';
+        const msg = adminErr.message || 'Database error';
+        const isMissingTable =
+          code === '42P01' ||
+          code === 'PGRST205' ||
+          /does not exist|schema cache/i.test(msg);
+        if (!isMissingTable) {
+          adminLookupError = msg;
+        }
+      } else {
+        adminTableReachable = true;
+        const { row: adminRow, identityMismatch } = selectBestMatchingAdminRow(
+          adminRows,
+          user.id,
+          emailLower
+        );
+
+        if (identityMismatch) {
+          return {
+            isAdmin: false,
+            role: 'admin',
+            permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+            isActive: false,
+            fullName: String(adminRow?.full_name || displayName),
+            roleSource: 'public.admin_users',
+            deniedCode: 'not_authorized',
+            deniedReason:
+              'Access Denied: Authenticated Supabase user UUID does not match the authorized Admin record.',
+          };
+        }
+
+        if (adminRow) {
+          const rowAny = adminRow as Record<string, any>;
+          if (rowAny.is_active === false) {
+            return {
+              isAdmin: false,
+              role: 'admin',
+              permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+              isActive: false,
+              fullName: String(rowAny.full_name || displayName),
+              roleSource: 'public.admin_users',
+              deniedCode: 'inactive',
+              deniedReason: 'This Admin account is inactive or disabled. Contact a Super Admin.',
+            };
+          }
+
+          const rawRole = String(rowAny.role || '').toLowerCase().trim();
+          if (!VALID_ADMIN_DB_ROLES.has(rawRole)) {
+            return {
+              isAdmin: false,
+              role: 'admin',
+              permissions: { ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false },
+              isActive: false,
+              fullName: String(rowAny.full_name || displayName),
+              roleSource: 'public.admin_users',
+              deniedCode: 'not_authorized',
+              deniedReason:
+                'Access Denied: Admin record does not have an authorized admin role.',
+            };
+          }
+
+          const role: AdminRole = rawRole === 'super_admin' ? 'super_admin' : 'admin';
+
+          return {
+            isAdmin: true,
+            role,
+            permissions: normalizePermissions(rowAny.permissions, role),
+            isActive: true,
+            fullName: String(rowAny.full_name || displayName),
+            roleSource: 'public.admin_users',
+          };
+        }
+      }
+    }
+  } catch (err: unknown) {
+    adminLookupError = err instanceof Error ? err.message : String(err);
   }
 
   if (adminLookupError) {

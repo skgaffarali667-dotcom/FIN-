@@ -44,30 +44,28 @@ function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
   }
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function resolveAuthUserId(
   serviceClient: ReturnType<typeof createClient>,
   adminRow: Record<string, unknown>
 ): Promise<string | null> {
-  if (typeof adminRow.user_id === 'string' && adminRow.user_id) {
-    return adminRow.user_id;
+  const rowId = String(adminRow.id || '').trim();
+  const rowEmail = String(adminRow.identifier || '').toLowerCase().trim();
+  if (!UUID_RE.test(rowId)) {
+    return null;
   }
-  const email = String(adminRow.identifier || adminRow.email || '').toLowerCase().trim();
-  if (!email) return null;
 
-  let page = 1;
-  const perPage = 1000;
-  while (true) {
-    const { data, error } = await serviceClient.auth.admin.listUsers({ page, perPage });
-    if (error) return null;
-    const users = Array.isArray(data?.users) ? data.users : [];
-    const found = users.find(
-      (u: { id?: string; email?: string | null }) =>
-        (u.email || '').toLowerCase().trim() === email
-    );
-    if (found?.id) return found.id;
-    if (users.length < perPage) return null;
-    page += 1;
+  const { data: userRes, error: userErr } = await serviceClient.auth.admin.getUserById(rowId);
+  if (userErr || !userRes?.user) {
+    return null;
   }
+
+  const authEmail = String(userRes.user.email || '').toLowerCase().trim();
+  if (rowEmail && authEmail && rowEmail !== authEmail) {
+    return null;
+  }
+  return userRes.user.id;
 }
 
 Deno.serve(async (req: Request) => {
@@ -122,30 +120,38 @@ Deno.serve(async (req: Request) => {
   }
 
   const callerEmail = (callerData.user.email || '').toLowerCase().trim();
+  const callerEmailVerified = Boolean(
+    callerData.user.email_confirmed_at || callerData.user.confirmed_at
+  );
+  if (!callerEmail || !callerEmailVerified) {
+    return jsonResponse(
+      { error: 'Forbidden: Verified Supabase Auth email identity is required.' },
+      403
+    );
+  }
+
   const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
-  // Verify caller is an active Super Admin (no hardcoded email bypass; disabled DB rows are always rejected)
+  // Verify caller is an active Super Admin strictly linked by id = auth.uid() (no email-only or app_metadata bypass)
   let isSuperAdmin = false;
   let explicitlyDisabled = false;
 
-  if (callerEmail) {
-    const { data: callerAdminRow } = await serviceClient
-      .from('admin_users')
-      .select('role, is_active')
-      .ilike('identifier', callerEmail)
-      .maybeSingle();
+  const { data: callerAdminRow } = await serviceClient
+    .from('admin_users')
+    .select('id, identifier, role, is_active')
+    .eq('id', callerData.user.id)
+    .maybeSingle();
 
-    if (callerAdminRow) {
-      if (callerAdminRow.is_active === false) {
-        explicitlyDisabled = true;
-      } else if (String(callerAdminRow.role || '').toLowerCase() === 'super_admin') {
-        isSuperAdmin = true;
-      }
+  if (callerAdminRow) {
+    const rowIdentifier = String(callerAdminRow.identifier || '').toLowerCase().trim();
+    if (callerAdminRow.is_active === false) {
+      explicitlyDisabled = true;
+    } else if (
+      rowIdentifier === callerEmail &&
+      String(callerAdminRow.role || '').toLowerCase() === 'super_admin'
+    ) {
+      isSuperAdmin = true;
     }
-  }
-
-  if (!explicitlyDisabled && !isSuperAdmin && callerData.user.app_metadata?.role === 'super_admin') {
-    isSuperAdmin = true;
   }
 
   if (!isSuperAdmin || explicitlyDisabled) {
@@ -175,7 +181,7 @@ Deno.serve(async (req: Request) => {
   if (action === 'status') {
     const { data: adminRows, error: listErr } = await serviceClient
       .from('admin_users')
-      .select('id, identifier, user_id, role')
+      .select('id, identifier, role')
       .order('created_at', { ascending: false });
 
     if (listErr) {
@@ -250,7 +256,7 @@ Deno.serve(async (req: Request) => {
 
   const { data: targetAdmin, error: targetErr } = await serviceClient
     .from('admin_users')
-    .select('id, identifier, user_id, role, full_name')
+    .select('id, identifier, role, full_name')
     .eq('id', targetAdminId)
     .maybeSingle();
 

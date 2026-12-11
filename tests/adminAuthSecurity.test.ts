@@ -155,6 +155,7 @@ test('Scenario 3: Valid authorized Admin proceeds from password auth (AAL1) to T
           user: {
             id: userId,
             email: 'ops@example.com',
+            email_confirmed_at: '2026-01-01T00:00:00Z',
             app_metadata: {},
             user_metadata: { full_name: 'Ops Admin' },
             factors: [
@@ -175,6 +176,7 @@ test('Scenario 3: Valid authorized Admin proceeds from password auth (AAL1) to T
         body: {
           id: userId,
           email: 'ops@example.com',
+          email_confirmed_at: '2026-01-01T00:00:00Z',
           app_metadata: {},
           user_metadata: { full_name: 'Ops Admin' },
           factors: [
@@ -211,7 +213,7 @@ test('Scenario 3: Valid authorized Admin proceeds from password auth (AAL1) to T
       return {
         status: 200,
         body: {
-          id: 'adm-1',
+          id: userId,
           identifier: 'ops@example.com',
           full_name: 'Ops Admin',
           role: 'super_admin',
@@ -312,6 +314,7 @@ test('Scenario 5: Regular FINVOYAGE user in Auth (not in admin_users) is denied 
           user: {
             id: userId,
             email: 'regular.user@example.com',
+            email_confirmed_at: '2026-01-01T00:00:00Z',
             app_metadata: {},
             user_metadata: {},
           },
@@ -362,6 +365,7 @@ test('Scenario 6: Inactive admin account (is_active: false) is rejected and sign
           user: {
             id: userId,
             email: 'disabled.admin@example.com',
+            email_confirmed_at: '2026-01-01T00:00:00Z',
             app_metadata: { role: 'super_admin' },
             user_metadata: {},
           },
@@ -379,7 +383,7 @@ test('Scenario 6: Inactive admin account (is_active: false) is rejected and sign
       return {
         status: 200,
         body: {
-          id: 'adm-disabled',
+          id: userId,
           identifier: 'disabled.admin@example.com',
           full_name: 'Disabled Admin',
           role: 'admin',
@@ -547,6 +551,7 @@ test('Scenario 12: requestAdminPasswordReset & completeAdminPasswordRecovery enf
         body: {
           id: userId,
           email: 'ops@example.com',
+          email_confirmed_at: '2026-01-01T00:00:00Z',
           app_metadata: {},
           user_metadata: { full_name: 'Ops Admin' },
           factors: [],
@@ -730,6 +735,7 @@ test('Scenario 15: verifyRecoverySessionAdminAccess rejects non-admin recovery s
         body: {
           id: regularUserId,
           email: 'user@example.com',
+          email_confirmed_at: '2026-01-01T00:00:00Z',
           app_metadata: {},
           user_metadata: {},
           factors: [],
@@ -809,6 +815,7 @@ test('Scenario 16: Recovery callback supports implicit access_token+refresh_toke
           user: {
             id: adminId,
             email: 'super@finvoyage.xyz',
+            email_confirmed_at: '2026-01-01T00:00:00Z',
             app_metadata: {},
             user_metadata: { full_name: 'Super Admin' },
             factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
@@ -828,6 +835,7 @@ test('Scenario 16: Recovery callback supports implicit access_token+refresh_toke
           user: {
             id: adminId,
             email: 'super@finvoyage.xyz',
+            email_confirmed_at: '2026-01-01T00:00:00Z',
             app_metadata: {},
             user_metadata: { full_name: 'Super Admin' },
             factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
@@ -841,6 +849,7 @@ test('Scenario 16: Recovery callback supports implicit access_token+refresh_toke
         body: {
           id: adminId,
           email: 'super@finvoyage.xyz',
+          email_confirmed_at: '2026-01-01T00:00:00Z',
           app_metadata: {},
           user_metadata: { full_name: 'Super Admin' },
           factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
@@ -960,6 +969,7 @@ test('Scenario 17: Every recovery call site (requestAdminPasswordReset & resetSu
         body: {
           id: superAdminId,
           email: 'super@finvoyage.xyz',
+          email_confirmed_at: '2026-01-01T00:00:00Z',
           app_metadata: {},
           user_metadata: { full_name: 'Super Admin' },
           factors: [{ id: 'factor-1', factor_type: 'totp', status: 'verified' }],
@@ -1196,6 +1206,7 @@ test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token,
         body: {
           id: picked.id,
           email: picked.email,
+          email_confirmed_at: '2026-01-01T00:00:00Z',
           app_metadata: {},
           user_metadata: { full_name: picked.name },
           factors:
@@ -1223,7 +1234,6 @@ test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token,
                 admin_users: {
                   properties: {
                     id: {},
-                    user_id: {},
                     identifier: {},
                     full_name: {},
                     role: {},
@@ -1248,8 +1258,7 @@ test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token,
           status: 200,
           body: [
             {
-              id: 'legacy-pk-super',
-              user_id: superId,
+              id: superId,
               identifier: 'super@finvoyage.xyz',
               full_name: 'Super Admin',
               role: 'super_admin',
@@ -1265,7 +1274,6 @@ test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token,
           body: [
             {
               id: mfaAdminId,
-              user_id: mfaAdminId,
               identifier: 'mfa@finvoyage.xyz',
               full_name: 'MFA Admin',
               role: 'admin',
@@ -1281,7 +1289,6 @@ test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token,
           body: [
             {
               id: inactiveAdminId,
-              user_id: inactiveAdminId,
               identifier: 'disabled@finvoyage.xyz',
               full_name: 'Disabled Admin',
               role: 'admin',
@@ -1296,8 +1303,7 @@ test('Scenario 18: Recovery authorization, UUID/role enforcement, expired token,
           status: 200,
           body: [
             {
-              id: 'adm-uuid-mismatch',
-              user_id: mismatchRecordUuid,
+              id: mismatchRecordUuid,
               identifier: 'ops@finvoyage.xyz',
               full_name: 'Ops Admin',
               role: 'super_admin',
@@ -1576,7 +1582,13 @@ test('Scenario 20: Migration 11 enforces explicit least-privilege grants, operat
 
   try {
     const { verifyUserAdminRole } = await import('../src/lib/authService');
-    const mockUser = { id: userId, email: 'ops@finvoyage.xyz', app_metadata: {}, user_metadata: {} } as any;
+    const mockUser = {
+      id: userId,
+      email: 'ops@finvoyage.xyz',
+      email_confirmed_at: '2026-01-01T00:00:00Z',
+      app_metadata: {},
+      user_metadata: {},
+    } as any;
 
     mockedDbRole = 'sub_admin';
     const rejected = await verifyUserAdminRole(mockUser);
@@ -1591,4 +1603,599 @@ test('Scenario 20: Migration 11 enforces explicit least-privilege grants, operat
     await cleanup();
   }
 });
+
+test('Scenario 21: Live schema reconciliation (no user_id, password_has isolation, strict PK UUID linking, Edge Functions, and Migration 12 security)', async () => {
+  const mig12Src = readProjectFile('supabase/migrations/20261211_12_live_schema_admin_users_security.sql');
+  const executableSql = mig12Src.replace(/--.*$/gm, '');
+
+  // 1. Live schema compatibility: zero ADD/DROP/RENAME COLUMN, zero user_id column assumptions, zero destructive data ops
+  assert.doesNotMatch(executableSql, /\bALTER\s+TABLE\b[\s\S]*?\b(?:ADD|DROP|RENAME)\s+COLUMN\b/i);
+  assert.doesNotMatch(executableSql, /\buser_id\b/i);
+  assert.doesNotMatch(executableSql, /\bDROP\s+TABLE\b/i);
+  assert.doesNotMatch(executableSql, /\bTRUNCATE\s+/i);
+  assert.doesNotMatch(executableSql, /\bDELETE\s+FROM\s+public\./i);
+
+  // 2. Preserves Verified Super Admin preflight check & password_has column awareness
+  assert.match(executableSql, /a2163b72-9f0a-4352-9472-b574858e500e/);
+  assert.match(executableSql, /skimraiali786@gmail\.com/);
+  assert.match(executableSql, /password_has/);
+
+  // 3. Revokes ALL table & column privileges from PUBLIC, anon, authenticated; grants column-level SELECT/UPDATE excluding password_has; zero INSERT
+  assert.match(executableSql, /REVOKE\s+ALL\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated;/i);
+  assert.match(executableSql, /REVOKE\s+ALL\s+\(password_has\)\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated;/i);
+  assert.match(executableSql, /REVOKE\s+ALL\s+\(%I\)\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated/i);
+  assert.match(executableSql, /FROM\s+information_schema\.column_privileges[\s\S]*?grantee\s*=\s*'authenticated'/i);
+  assert.match(executableSql, /GRANT\s+SELECT\s*\([\s\S]*?\)\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
+  assert.match(executableSql, /GRANT\s+UPDATE\s*\([\s\S]*?\)\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
+  assert.match(executableSql, /GRANT\s+DELETE\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
+  assert.doesNotMatch(executableSql, /GRANT\s+(?:ALL|INSERT)\b[\s\S]*?ON\s+TABLE\s+public\.admin_users/i);
+  const selectGrantBlock = executableSql.match(/GRANT\s+SELECT\s*\(([\s\S]*?)\)\s+ON\s+TABLE\s+public\.admin_users/i);
+  assert.ok(selectGrantBlock);
+  assert.doesNotMatch(selectGrantBlock[1], /\bpassword_has\b|\bpassword_hash\b/i);
+
+  // 4. Zero RLS recursion, fail-closed email verification, unknown policy gate before privilege edits, and table+column assertions
+  const policyBlocks = executableSql.match(/CREATE\s+POLICY[\s\S]*?;/gi) || [];
+  assert.equal(policyBlocks.length, 3);
+  for (const pol of policyBlocks) {
+    assert.doesNotMatch(pol, /\bFROM\s+(?:public\.)?admin_users\b/i, `Policy must not query admin_users directly (RLS recursion): ${pol}`);
+  }
+  assert.match(executableSql, /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.has_no_conflicting_admin_identity\(\)[\s\S]*?SECURITY\s+DEFINER[\s\S]*?SET\s+search_path\s*=\s*public/i);
+  assert.match(executableSql, /REVOKE\s+ALL\s+ON\s+FUNCTION\s+public\.has_no_conflicting_admin_identity\(\)\s+FROM\s+PUBLIC,\s*anon;/i);
+  assert.match(executableSql, /GRANT\s+EXECUTE\s+ON\s+FUNCTION\s+public\.has_no_conflicting_admin_identity\(\)\s+TO\s+authenticated;/i);
+  assert.match(executableSql, /is_verified_admin_auth_user\(\)/);
+  assert.match(executableSql, /email_confirmed_at IS NOT NULL/);
+  assert.doesNotMatch(executableSql, /user_metadata|email_verified/i, 'SQL verification must fail closed without trusting user_metadata.email_verified');
+  assert.match(executableSql, /PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES:\s*Unknown existing RLS policy/i);
+  assert.ok(
+    executableSql.indexOf('PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES') < executableSql.indexOf('REVOKE ALL ON TABLE public.admin_users'),
+    'Unknown policy check must stop BEFORE privilege modifications'
+  );
+  assert.doesNotMatch(executableSql, /DROP\s+POLICY\s+IF\s+EXISTS\s+"(?:Enable read access|Admin users read|Allow all|Public read)/i);
+  assert.match(executableSql, /coalesce\(auth\.jwt\(\) ->> 'aal', ''\) = 'aal2'/);
+  assert.match(executableSql, /lower\(trim\(a\.id\)\) = lower\(trim\(auth\.uid\(\)::text\)\)/);
+  assert.doesNotMatch(executableSql, /app_metadata/i);
+  assert.doesNotMatch(executableSql, /CREATE\s+POLICY[\s\S]*?\bFOR\s+(?:ALL|INSERT)\b/i);
+  assert.match(executableSql, /Super admin delete admins[\s\S]*?lower\(trim\(id\)\)\s*<>\s*lower\(trim\(auth\.uid\(\)::text\)\)/i);
+  assert.match(executableSql, /SECURITY ASSERTION FAILED: PUBLIC or anon still holds column-level grants/);
+  assert.match(executableSql, /SECURITY ASSERTION FAILED: password_has column privilege still exposed/);
+  assert.match(executableSql, /SECURITY ASSERTION FAILED: authenticated holds unexpected column privilege/);
+
+  // 5. Edge Functions reconciled with live schema (no user_id, password_has insert & redaction, no app_metadata bypass)
+  const createFnSrc = readProjectFile('supabase/functions/create-admin-user/index.ts');
+  const createFnCode = createFnSrc.replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(createFnCode, /\buser_id\b/);
+  assert.match(createFnSrc, /id:\s*authUserId/);
+  assert.match(createFnSrc, /password_has:\s*'supabase_auth_managed'/);
+  assert.match(createFnSrc, /password_has:\s*_p1/);
+  assert.doesNotMatch(createFnSrc, /app_metadata\?\.role\s*===\s*'super_admin'/);
+
+  const mfaFnSrc = readProjectFile('supabase/functions/manage-admin-mfa/index.ts');
+  assert.doesNotMatch(mfaFnSrc, /adminRow\.user_id/);
+  assert.doesNotMatch(mfaFnSrc, /\.select\([^)]*user_id/);
+  assert.doesNotMatch(mfaFnSrc, /app_metadata\?\.role\s*===\s*'super_admin'/);
+
+  const fcmFnSrc = readProjectFile('supabase/functions/send-fcm-broadcast/index.ts');
+  assert.doesNotMatch(fcmFnSrc, /app_metadata\?\.role\s*===\s*'super_admin'/);
+
+  // 6. Client projection & auth queries never request user_id or password_has
+  const serviceSrc = readProjectFile('src/lib/finvoyageService.ts');
+  assert.match(serviceSrc, /'password_has'/);
+  const authSrc = readProjectFile('src/lib/authService.ts');
+  const verifyFnBody = authSrc.slice(
+    authSrc.indexOf('export async function verifyUserAdminRole'),
+    authSrc.indexOf('export function normalizeAdminIdentifier')
+  );
+  assert.doesNotMatch(verifyFnBody, /'user_id'/);
+  assert.doesNotMatch(verifyFnBody, /app_metadata\?\.role/);
+  assert.doesNotMatch(verifyFnBody, /from\('user_roles'\)/);
+
+  // 7. Runtime tests against exact verified live schema (including password_has never leaked/queried)
+  const verifiedSuperId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const unlinkedRegularId = '99999999-9999-4999-8999-999999999999';
+  const inactiveId = '88888888-8888-4888-8888-888888888888';
+  const superAal2Jwt = createFakeJwt({ sub: verifiedSuperId, email: 'skimraiali786@gmail.com', aal: 'aal2' });
+  const spoofedRegularJwt = createFakeJwt({ sub: unlinkedRegularId, email: 'skimraiali786@gmail.com', aal: 'aal2' });
+  const inactiveJwt = createFakeJwt({ sub: inactiveId, email: 'disabled@finvoyage.xyz', aal: 'aal2' });
+
+  let requestedAdminSelect = '';
+  let patchedAdminPayload: Record<string, unknown> | null = null;
+  let runtimeScenario: 'super' | 'spoofed_email' | 'unverified' | 'inactive' | 'regular_app_meta' | 'anon_denied' = 'super';
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/auth/v1/token?grant_type=password')) {
+      if (runtimeScenario === 'super') {
+        return {
+          status: 200,
+          body: {
+            access_token: superAal2Jwt,
+            token_type: 'bearer',
+            expires_in: 3600,
+            refresh_token: 'super-refresh',
+            user: {
+              id: verifiedSuperId,
+              email: 'skimraiali786@gmail.com',
+              email_confirmed_at: '2026-01-01T00:00:00Z',
+              app_metadata: { role: 'super_admin' },
+              user_metadata: { full_name: 'Super Admin' },
+              factors: [{ id: 'f1', factor_type: 'totp', status: 'verified' }],
+            },
+          },
+        };
+      }
+      if (runtimeScenario === 'inactive') {
+        return {
+          status: 200,
+          body: {
+            access_token: inactiveJwt,
+            token_type: 'bearer',
+            expires_in: 3600,
+            refresh_token: 'inact-refresh',
+            user: {
+              id: inactiveId,
+              email: 'disabled@finvoyage.xyz',
+              email_confirmed_at: '2026-01-01T00:00:00Z',
+              app_metadata: {},
+              user_metadata: {},
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          access_token: spoofedRegularJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'reg-refresh',
+          user: {
+            id: unlinkedRegularId,
+            email: runtimeScenario === 'regular_app_meta' ? 'player@finvoyage.xyz' : 'skimraiali786@gmail.com',
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: runtimeScenario === 'regular_app_meta' ? { role: 'super_admin' } : {},
+            user_metadata: {},
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          id: verifiedSuperId,
+          email: 'skimraiali786@gmail.com',
+          email_confirmed_at: '2026-01-01T00:00:00Z',
+          app_metadata: {},
+          user_metadata: { full_name: 'Super Admin' },
+          factors: [{ id: 'f1', factor_type: 'totp', status: 'verified' }],
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return {
+        status: 200,
+        body: runtimeScenario === 'super' ? [{ id: 'f1', factor_type: 'totp', status: 'verified' }] : [],
+      };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      return { status: 204, body: {} };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties: {
+                id: {},
+                identifier: {},
+                full_name: {},
+                role: {},
+                permissions: {},
+                is_active: {},
+                created_by: {},
+                created_at: {},
+                updated_at: {},
+              },
+            },
+            admin_activity_logs: {
+              properties: {
+                action: {},
+                module: {},
+                actor_email: {},
+                target_id: {},
+                details: {},
+                before_data: {},
+                after_data: {},
+                created_at: {},
+              },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      const parsed = new URL(url);
+      requestedAdminSelect = parsed.searchParams.get('select') || '';
+      assert.doesNotMatch(requestedAdminSelect, /\buser_id\b|\bpassword_has\b|\bpassword_hash\b/i);
+
+      if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+        patchedAdminPayload = JSON.parse(String(init?.body || '{}'));
+        return { status: 200, body: {} };
+      }
+
+      if (runtimeScenario === 'anon_denied') {
+        return { status: 401, body: { code: '42501', message: 'permission denied for table admin_users' } };
+      }
+      if (runtimeScenario === 'regular_app_meta') {
+        return { status: 200, body: [] };
+      }
+      if (runtimeScenario === 'inactive') {
+        return {
+          status: 200,
+          body: [
+            {
+              id: inactiveId,
+              identifier: 'disabled@finvoyage.xyz',
+              full_name: 'Disabled Admin',
+              role: 'admin',
+              is_active: false,
+              permissions: { dashboard: true },
+            },
+          ],
+        };
+      }
+      if (url.includes('sub-admin-1')) {
+        return {
+          status: 200,
+          body: {
+            id: 'sub-admin-1',
+            identifier: 'subadmin@finvoyage.xyz',
+            full_name: 'Sub Admin',
+            role: 'admin',
+            is_active: true,
+            permissions: { dashboard: true },
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: [
+          {
+            id: verifiedSuperId,
+            identifier: 'skimraiali786@gmail.com',
+            full_name: 'Super Admin',
+            role: 'super_admin',
+            is_active: true,
+            permissions: { dashboard: true },
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ],
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { signInAdmin, verifyUserAdminRole, signOutAdmin } = await import('../src/lib/authService');
+    const { fetchAdminAccounts, updateAdminAccountPermissions } = await import('../src/lib/finvoyageService');
+
+    // A. Verified live Super Admin login succeeds with AAL2 and exact live schema
+    runtimeScenario = 'super';
+    const superLogin = await signInAdmin('skimraiali786@gmail.com', 'SuperStrong#2026');
+    assert.equal(superLogin.success, true);
+    assert.equal(superLogin.adminContext?.role, 'super_admin');
+    assert.equal(superLogin.adminContext?.userId, verifiedSuperId);
+
+    // B. Admin CRUD fetch & update work with live columns and never select or leak password_has
+    const fetched = await fetchAdminAccounts();
+    assert.equal(fetched.status, 'success');
+    assert.equal(fetched.data[0].id, verifiedSuperId);
+    assert.equal((fetched.data[0] as any).password_has, undefined);
+
+    await updateAdminAccountPermissions('sub-admin-1', {
+      role: 'admin',
+      permissions: { bookings: true } as any,
+    });
+    assert.ok(patchedAdminPayload);
+    assert.equal((patchedAdminPayload as any).role, 'admin');
+
+    // C. Email-only spoofed / conflicting UUID identity is denied
+    await signOutAdmin();
+    runtimeScenario = 'spoofed_email';
+    const spoofedRes = await signInAdmin('skimraiali786@gmail.com', 'AnyPass#123');
+    assert.equal(spoofedRes.success, false);
+    assert.equal(spoofedRes.errorCode, 'not_authorized');
+    assert.match(spoofedRes.error || '', /UUID does not match/i);
+
+    // D. Unverified email identity is denied (both null and missing email_confirmed_at even if user_metadata.email_verified=true)
+    runtimeScenario = 'unverified';
+    const unverifiedRes = await verifyUserAdminRole({
+      id: verifiedSuperId,
+      email: 'skimraiali786@gmail.com',
+      email_confirmed_at: null,
+      app_metadata: {},
+      user_metadata: { email_verified: true },
+    } as any);
+    assert.equal(unverifiedRes.isAdmin, false);
+    assert.equal(unverifiedRes.deniedCode, 'not_authorized');
+
+    const missingConfirmedRes = await verifyUserAdminRole({
+      id: verifiedSuperId,
+      email: 'skimraiali786@gmail.com',
+      app_metadata: {},
+      user_metadata: { email_verified: true },
+    } as any);
+    assert.equal(missingConfirmedRes.isAdmin, false);
+    assert.equal(missingConfirmedRes.deniedCode, 'not_authorized');
+
+    // E. Regular user with orphan app_metadata claim (no admin_users row) is denied
+    runtimeScenario = 'regular_app_meta';
+    const regularMetaRes = await signInAdmin('player@finvoyage.xyz', 'PlayerPass#123');
+    assert.equal(regularMetaRes.success, false);
+    assert.equal(regularMetaRes.errorCode, 'not_authorized');
+
+    // F. Inactive admin is denied
+    runtimeScenario = 'inactive';
+    const inactiveRes = await signInAdmin('disabled@finvoyage.xyz', 'AdminPass#123');
+    assert.equal(inactiveRes.success, false);
+    assert.equal(inactiveRes.errorCode, 'inactive');
+
+    // G. Permission denied / ungranted table returns network_or_config instead of bypassing
+    runtimeScenario = 'anon_denied';
+    const deniedTableRes = await signInAdmin('skimraiali786@gmail.com', 'SuperStrong#2026');
+    assert.equal(deniedTableRes.success, false);
+    assert.equal(deniedTableRes.errorCode, 'network_or_config');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon/non-admin/unverified denied, password_has blocked, self-delete blocked, existing rows preserved)', () => {
+  type RoleType = 'anon' | 'authenticated';
+  interface AuthUserRow {
+    id: string;
+    email: string;
+    email_confirmed_at: string | null;
+    deleted_at: string | null;
+  }
+  interface AdminRow {
+    id: string;
+    identifier: string;
+    full_name: string;
+    password_has: string;
+    role: 'super_admin' | 'admin';
+    permissions: Record<string, boolean>;
+    is_active: boolean;
+    created_by: string | null;
+    created_at: string;
+    updated_at: string;
+  }
+
+  const superAdminId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const subAdminId = '11111111-1111-4111-8111-111111111111';
+  const regularUserId = '22222222-2222-4222-8222-222222222222';
+  const unverifiedAdminId = '33333333-3333-4333-8333-333333333333';
+
+  const authUsers: AuthUserRow[] = [
+    { id: superAdminId, email: 'skimraiali786@gmail.com', email_confirmed_at: '2026-01-01T00:00:00Z', deleted_at: null },
+    { id: subAdminId, email: 'ops@finvoyage.xyz', email_confirmed_at: '2026-01-01T00:00:00Z', deleted_at: null },
+    { id: regularUserId, email: 'player@finvoyage.xyz', email_confirmed_at: '2026-01-01T00:00:00Z', deleted_at: null },
+    { id: unverifiedAdminId, email: 'unverified@finvoyage.xyz', email_confirmed_at: null, deleted_at: null },
+  ];
+
+  const adminRows: AdminRow[] = [
+    {
+      id: superAdminId,
+      identifier: 'skimraiali786@gmail.com',
+      full_name: 'Verified Super Admin',
+      password_has: 'bcrypt$super_secret_hash',
+      role: 'super_admin',
+      permissions: { dashboard: true },
+      is_active: true,
+      created_by: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: subAdminId,
+      identifier: 'ops@finvoyage.xyz',
+      full_name: 'Ops Admin',
+      password_has: 'supabase_auth_managed',
+      role: 'admin',
+      permissions: { dashboard: true, bookings: true },
+      is_active: true,
+      created_by: 'skimraiali786@gmail.com',
+      created_at: '2026-01-02T00:00:00Z',
+      updated_at: '2026-01-02T00:00:00Z',
+    },
+    {
+      id: unverifiedAdminId,
+      identifier: 'unverified@finvoyage.xyz',
+      full_name: 'Unverified Admin',
+      password_has: 'supabase_auth_managed',
+      role: 'admin',
+      permissions: { dashboard: true },
+      is_active: true,
+      created_by: 'skimraiali786@gmail.com',
+      created_at: '2026-01-03T00:00:00Z',
+      updated_at: '2026-01-03T00:00:00Z',
+    },
+  ];
+
+  const grantedSelectCols = new Set([
+    'id', 'identifier', 'full_name', 'role', 'permissions', 'is_active', 'created_by', 'created_at', 'updated_at',
+  ]);
+  const grantedUpdateCols = new Set(['full_name', 'role', 'permissions', 'is_active', 'updated_at']);
+
+  interface SessionCtx {
+    dbRole: RoleType;
+    uid: string | null;
+    jwtEmail: string | null;
+    aal: 'aal1' | 'aal2' | '';
+    authUsersAccessible?: boolean;
+  }
+
+  let policyEvaluationDepth = 0;
+
+  // Mirrors Migration 12 SECURITY DEFINER helpers (bypass RLS without recursion)
+  const isVerifiedAdminAuthUser = (ctx: SessionCtx): boolean => {
+    if (!ctx.uid || !(ctx.jwtEmail || '').trim()) return false;
+    if (ctx.authUsersAccessible === false) return false; // fail closed on insufficient_privilege
+    const emailNorm = ctx.jwtEmail!.toLowerCase().trim();
+    return authUsers.some(
+      u =>
+        u.id === ctx.uid &&
+        u.deleted_at === null &&
+        u.email_confirmed_at !== null &&
+        u.email.toLowerCase().trim() === emailNorm
+    );
+  };
+
+  const hasNoConflictingAdminIdentity = (ctx: SessionCtx): boolean => {
+    const emailNorm = (ctx.jwtEmail || '').toLowerCase().trim();
+    const uidNorm = (ctx.uid || '').toLowerCase().trim();
+    if (!uidNorm || !emailNorm) return false;
+    return !adminRows.some(c => {
+      const cid = c.id.toLowerCase().trim();
+      const cident = c.identifier.toLowerCase().trim();
+      const matchesCaller = cid === uidNorm || cident === emailNorm;
+      if (!matchesCaller) return false;
+      return !c.is_active || cid !== uidNorm || cident !== emailNorm;
+    });
+  };
+
+  const isSuperAdminSql = (ctx: SessionCtx): boolean => {
+    if (!ctx.uid || ctx.aal !== 'aal2') return false;
+    if (!isVerifiedAdminAuthUser(ctx) || !hasNoConflictingAdminIdentity(ctx)) return false;
+    const emailNorm = (ctx.jwtEmail || '').toLowerCase().trim();
+    const uidNorm = ctx.uid.toLowerCase().trim();
+    return adminRows.some(
+      a =>
+        a.id.toLowerCase().trim() === uidNorm &&
+        a.identifier.toLowerCase().trim() === emailNorm &&
+        a.role === 'super_admin' &&
+        a.is_active
+    );
+  };
+
+  const selectPolicyUsing = (ctx: SessionCtx, row: AdminRow): boolean => {
+    policyEvaluationDepth += 1;
+    try {
+      if (policyEvaluationDepth > 1) {
+        throw new Error('42P17: infinite recursion detected in policy for relation "admin_users"');
+      }
+      if (isSuperAdminSql(ctx)) return true;
+      const emailNorm = (ctx.jwtEmail || '').toLowerCase().trim();
+      const uidNorm = (ctx.uid || '').toLowerCase().trim();
+      return (
+        Boolean(ctx.uid) &&
+        isVerifiedAdminAuthUser(ctx) &&
+        hasNoConflictingAdminIdentity(ctx) &&
+        row.is_active &&
+        row.id.toLowerCase().trim() === uidNorm &&
+        row.identifier.toLowerCase().trim() === emailNorm
+      );
+    } finally {
+      policyEvaluationDepth -= 1;
+    }
+  };
+
+  const execSelect = (ctx: SessionCtx, columns: string[]): Record<string, unknown>[] => {
+    if (ctx.dbRole !== 'authenticated') {
+      throw new Error('42501: permission denied for table admin_users');
+    }
+    for (const col of columns) {
+      if (!grantedSelectCols.has(col)) {
+        throw new Error(`42501: permission denied for column "${col}" of relation "admin_users"`);
+      }
+    }
+    return adminRows
+      .filter(row => selectPolicyUsing(ctx, row))
+      .map(row => Object.fromEntries(columns.map(c => [c, (row as any)[c]])));
+  };
+
+  const execUpdate = (ctx: SessionCtx, targetId: string, patch: Record<string, unknown>): number => {
+    if (ctx.dbRole !== 'authenticated') {
+      throw new Error('42501: permission denied for table admin_users');
+    }
+    for (const col of Object.keys(patch)) {
+      if (!grantedUpdateCols.has(col)) {
+        throw new Error(`42501: permission denied for column "${col}" of relation "admin_users"`);
+      }
+    }
+    let updated = 0;
+    for (const row of adminRows) {
+      if (row.id !== targetId) continue;
+      if (!isSuperAdminSql(ctx)) continue;
+      const nextRole = String(patch.role ?? row.role).toLowerCase().trim();
+      if (nextRole !== 'super_admin' && nextRole !== 'admin') continue;
+      Object.assign(row, patch);
+      updated += 1;
+    }
+    return updated;
+  };
+
+  const execDelete = (ctx: SessionCtx, targetId: string): number => {
+    if (ctx.dbRole !== 'authenticated') {
+      throw new Error('42501: permission denied for table admin_users');
+    }
+    const uidNorm = (ctx.uid || '').toLowerCase().trim();
+    const idx = adminRows.findIndex(r => r.id === targetId);
+    if (idx === -1) return 0;
+    const row = adminRows[idx];
+    const allowed =
+      isSuperAdminSql(ctx) &&
+      row.id.toLowerCase().trim() !== uidNorm &&
+      row.role !== 'super_admin';
+    if (!allowed) return 0;
+    adminRows.splice(idx, 1);
+    return 1;
+  };
+
+  const anonCtx: SessionCtx = { dbRole: 'anon', uid: null, jwtEmail: null, aal: '' };
+  const regularCtx: SessionCtx = { dbRole: 'authenticated', uid: regularUserId, jwtEmail: 'player@finvoyage.xyz', aal: 'aal2' };
+  const unverifiedCtx: SessionCtx = { dbRole: 'authenticated', uid: unverifiedAdminId, jwtEmail: 'unverified@finvoyage.xyz', aal: 'aal2' };
+  const unconfirmedFallbackCtx: SessionCtx = { dbRole: 'authenticated', uid: superAdminId, jwtEmail: 'skimraiali786@gmail.com', aal: 'aal2', authUsersAccessible: false };
+  const superAal1Ctx: SessionCtx = { dbRole: 'authenticated', uid: superAdminId, jwtEmail: 'skimraiali786@gmail.com', aal: 'aal1' };
+  const superAal2Ctx: SessionCtx = { dbRole: 'authenticated', uid: superAdminId, jwtEmail: 'skimraiali786@gmail.com', aal: 'aal2' };
+
+  // 1. Anonymous table and column access denied
+  assert.throws(() => execSelect(anonCtx, ['id']), /42501: permission denied/);
+  assert.throws(() => execSelect(anonCtx, ['password_has']), /42501: permission denied/);
+  assert.throws(() => execUpdate(anonCtx, subAdminId, { is_active: false }), /42501: permission denied/);
+  assert.throws(() => execDelete(anonCtx, subAdminId), /42501: permission denied/);
+
+  // 2. password_has cannot be selected or updated even by AAL2 Super Admin
+  assert.throws(() => execSelect(superAal2Ctx, ['id', 'password_has']), /42501: permission denied for column "password_has"/);
+  assert.throws(() => execUpdate(superAal2Ctx, subAdminId, { password_has: 'tamper' }), /42501: permission denied for column "password_has"/);
+
+  // 3. Authenticated non-admin denied
+  assert.deepEqual(execSelect(regularCtx, ['id', 'identifier', 'role']), []);
+  assert.equal(execUpdate(regularCtx, subAdminId, { is_active: false }), 0);
+  assert.equal(execDelete(regularCtx, subAdminId), 0);
+
+  // 4. Unverified email & fail-closed auth.users verification denied
+  assert.deepEqual(execSelect(unverifiedCtx, ['id', 'identifier']), []);
+  assert.deepEqual(execSelect(unconfirmedFallbackCtx, ['id', 'identifier']), []);
+
+  // 5. RLS SELECT without recursion: AAL1 reads only own row; AAL2 Super Admin reads all 3 rows
+  const aal1Rows = execSelect(superAal1Ctx, ['id', 'identifier', 'role']);
+  assert.equal(aal1Rows.length, 1);
+  assert.equal(aal1Rows[0].id, superAdminId);
+  assert.equal(execUpdate(superAal1Ctx, subAdminId, { full_name: 'Blocked At AAL1' }), 0);
+
+  const aal2Rows = execSelect(superAal2Ctx, ['id', 'identifier', 'role']);
+  assert.equal(aal2Rows.length, 3);
+
+  // 6. Super Admin AAL2 can update sub-admin, CANNOT delete self or another super_admin
+  assert.equal(execUpdate(superAal2Ctx, subAdminId, { full_name: 'Updated Ops Admin' }), 1);
+  assert.equal(execDelete(superAal2Ctx, superAdminId), 0);
+  assert.ok(adminRows.some(r => r.id === superAdminId && r.identifier === 'skimraiali786@gmail.com' && r.role === 'super_admin' && r.is_active));
+  assert.equal(adminRows.length, 3, 'All existing admin rows preserved');
+});
+
+
 

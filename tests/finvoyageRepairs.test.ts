@@ -372,9 +372,11 @@ test('Security Hardening: verifyUserAdminRole and Edge Functions remove hardcode
 
   assert.doesNotMatch(verifyBody, /isDesignatedSuperAdminEmail/);
   assert.match(verifyBody, /rowAny\.is_active === false/);
-  assert.ok(
-    verifyBody.indexOf("from('admin_users')") < verifyBody.indexOf("app_metadata?.role === 'super_admin'"),
-    'verifyUserAdminRole must evaluate public.admin_users before app_metadata fallback'
+  assert.match(verifyBody, /from\('admin_users'\)/);
+  assert.doesNotMatch(
+    verifyBody,
+    /roleSource:\s*'auth\.app_metadata/,
+    'verifyUserAdminRole must not authorize solely via app_metadata fallback'
   );
 
   for (const fnFile of [

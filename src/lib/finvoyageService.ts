@@ -216,6 +216,7 @@ interface OpenApiFullCache {
 
 const SENSITIVE_COLUMNS_BLACKLIST = new Set([
   'password_hash',
+  'password_has',
   'password',
   'secret',
   'service_role_key',
@@ -721,12 +722,11 @@ export async function fetchAdminAccounts(): Promise<FeatureQueryResult<AdminAcco
   const res = await queryExactTable<AdminAccount>('admin_users', (row: any) => {
     const role: AdminRole =
       String(row.role || 'admin').toLowerCase() === 'super_admin' ? 'super_admin' : 'admin';
-    const resolvedEmail = String(row.identifier || row.email || '');
+    const resolvedEmail = String(row.identifier || '');
     return {
       id: String(row.id),
-      user_id: row.user_id || null,
       email: resolvedEmail,
-      full_name: String(row.full_name || row.name || resolvedEmail || 'Admin'),
+      full_name: String(row.full_name || resolvedEmail || 'Admin'),
       role,
       is_active: row.is_active !== false,
       permissions: normalizePermissions(row.permissions, role),
@@ -841,8 +841,7 @@ export async function createAdminAccount(params: {
 
   return {
     id: String(created.id),
-    user_id: created.user_id || fnData.auth_user_id || null,
-    email: String(created.identifier || created.email || cleanEmail),
+    email: String(created.identifier || cleanEmail),
     full_name: String(created.full_name || cleanEmail),
     role,
     is_active: created.is_active !== false,
@@ -924,12 +923,16 @@ export async function updateAdminAccountPermissions(
     throw new Error(`Failed to update admin permissions: ${error.message}`);
   }
 
+  const safeBeforeRow = beforeRow
+    ? (({ password_has: _p1, password_hash: _p2, ...rest }) => rest)(beforeRow)
+    : null;
+
   await logAdminActivity({
     action: 'update_admin_permissions',
     module: 'admin_management',
     targetId: adminId,
     details: `Updated admin configuration for ${beforeIdentifier || adminId} (${Object.keys(updates).join(', ')})`,
-    beforeData: beforeRow || null,
+    beforeData: safeBeforeRow,
     afterData: filtered,
   });
 }
