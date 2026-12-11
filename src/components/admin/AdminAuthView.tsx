@@ -167,9 +167,6 @@ export const AdminAuthView: React.FC<AdminAuthViewProps> = ({
     void verifyRecoverySessionAdminAccess().then(res => {
       if (cancelled) return;
       setRecoverySessionChecking(false);
-      if (typeof window !== 'undefined') {
-        window.history.replaceState(null, '', `${window.location.pathname}#admin`);
-      }
       if (!res.valid) {
         setRecoverySessionValid(false);
         setRecoverySessionDeniedCode(res.deniedCode || null);

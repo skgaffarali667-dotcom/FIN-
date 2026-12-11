@@ -184,13 +184,76 @@ export function clearSupabaseConfig(): void {
 let activeClient: SupabaseClient | null = null;
 let passwordRecoveryEventObserved = false;
 let clientAuthSubscription: { unsubscribe: () => void } | null = null;
+const RECOVERY_FLOW_STORAGE_KEY = 'finvoyage_admin_recovery_flow';
+export const HANDLED_RECOVERY_KEYS_STORAGE_KEY = 'finvoyage_handled_recovery_keys';
+const RECOVERY_FLOW_TTL_MS = 30 * 60 * 1000;
+
+function hasActiveRecoveryUrlHint(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const sp = new URLSearchParams(window.location?.search || '');
+    const rawHash = (window.location?.hash || '').replace(/^#/, '');
+    const hp = new URLSearchParams(rawHash.includes('=') ? rawHash : '');
+    const typeParam = (sp.get('type') || hp.get('type') || '').toLowerCase();
+    return (
+      sp.get('admin_recovery') === '1' ||
+      typeParam === 'recovery' ||
+      Boolean(sp.get('token_hash') && (sp.get('admin_recovery') === '1' || typeParam === 'recovery')) ||
+      Boolean(sp.get('code') && sp.get('admin_recovery') === '1') ||
+      Boolean(hp.get('access_token') && typeParam === 'recovery')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function markPasswordRecoveryObserved(): void {
+  passwordRecoveryEventObserved = true;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      sessionStorage.setItem(
+        RECOVERY_FLOW_STORAGE_KEY,
+        JSON.stringify({ active: true, observedAt: Date.now() })
+      );
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+}
 
 export function wasPasswordRecoveryEventObserved(): boolean {
-  return passwordRecoveryEventObserved;
+  if (passwordRecoveryEventObserved) return true;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(RECOVERY_FLOW_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as { active?: boolean; observedAt?: number };
+      if (
+        parsed?.active === true &&
+        typeof parsed.observedAt === 'number' &&
+        Date.now() - parsed.observedAt < RECOVERY_FLOW_TTL_MS
+      ) {
+        passwordRecoveryEventObserved = true;
+        return true;
+      }
+      sessionStorage.removeItem(RECOVERY_FLOW_STORAGE_KEY);
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  return false;
 }
 
 export function clearPasswordRecoveryObserved(): void {
   passwordRecoveryEventObserved = false;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      sessionStorage.removeItem(RECOVERY_FLOW_STORAGE_KEY);
+      sessionStorage.removeItem(HANDLED_RECOVERY_KEYS_STORAGE_KEY);
+    } catch {
+      // ignore storage restrictions
+    }
+  }
 }
 
 export function initSupabaseClient(): SupabaseClient | null {
@@ -223,9 +286,9 @@ export function initSupabaseClient(): SupabaseClient | null {
     });
     const { data: listener } = activeClient.auth.onAuthStateChange(event => {
       if (event === 'PASSWORD_RECOVERY') {
-        passwordRecoveryEventObserved = true;
-      } else if (event === 'SIGNED_OUT') {
-        passwordRecoveryEventObserved = false;
+        markPasswordRecoveryObserved();
+      } else if (event === 'SIGNED_OUT' && !hasActiveRecoveryUrlHint()) {
+        clearPasswordRecoveryObserved();
       }
     });
     clientAuthSubscription = listener?.subscription || null;

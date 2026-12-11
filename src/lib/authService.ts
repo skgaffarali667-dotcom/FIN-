@@ -1,13 +1,15 @@
-import { AuthMFAVerifyResponse, User } from '@supabase/supabase-js';
+import { AuthMFAVerifyResponse, Session, User } from '@supabase/supabase-js';
 import {
   CANONICAL_PROJECT_REF,
   CANONICAL_SUPABASE_URL,
+  HANDLED_RECOVERY_KEYS_STORAGE_KEY,
   clearPasswordRecoveryObserved,
   extractSupabaseProjectRef,
   getSupabase,
   getSupabaseConfig,
   isCanonicalProductionUrl,
   isNetworkOnline,
+  markPasswordRecoveryObserved,
   normalizeSupabaseUrl,
 } from './supabase';
 import {
@@ -1569,7 +1571,7 @@ export async function validateCurrentAdminSession(): Promise<AdminAuthResult> {
  */
 export async function signOutAdmin(): Promise<void> {
   lastInteractiveReauthAt = 0;
-  handledRecoveryExchangeKeys.clear();
+  clearHandledRecoveryExchangeKeys();
   clearPasswordRecoveryObserved();
   clearLocalAdminSessionState();
 
@@ -1964,10 +1966,80 @@ export async function requestAdminPasswordReset(identifier: string): Promise<{
 
 const handledRecoveryExchangeKeys = new Set<string>();
 
+function hasHandledRecoveryExchangeKey(key: string): boolean {
+  if (handledRecoveryExchangeKeys.has(key)) return true;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(HANDLED_RECOVERY_KEYS_STORAGE_KEY);
+      if (!raw) return false;
+      const list = JSON.parse(raw);
+      if (Array.isArray(list) && list.includes(key)) {
+        handledRecoveryExchangeKeys.add(key);
+        return true;
+      }
+    } catch {
+      // ignore invalid sessionStorage state
+    }
+  }
+  return false;
+}
+
+function markHandledRecoveryExchangeKey(key: string): void {
+  handledRecoveryExchangeKeys.add(key);
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(HANDLED_RECOVERY_KEYS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      const list: string[] = Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+      if (!list.includes(key)) {
+        list.push(key);
+        if (list.length > 10) list.shift();
+        sessionStorage.setItem(HANDLED_RECOVERY_KEYS_STORAGE_KEY, JSON.stringify(list));
+      }
+    } catch {
+      // ignore sessionStorage restrictions
+    }
+  }
+}
+
+function clearHandledRecoveryExchangeKeys(): void {
+  handledRecoveryExchangeKeys.clear();
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      sessionStorage.removeItem(HANDLED_RECOVERY_KEYS_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function stripSensitiveRecoveryParamsFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!window.history || typeof window.history.replaceState !== 'function') return;
+    const pathname = window.location?.pathname || '/';
+    const sp = new URLSearchParams(window.location?.search || '');
+    const hadAdminRecovery = sp.get('admin_recovery') === '1';
+
+    const nextSearch = hadAdminRecovery ? '?admin_recovery=1' : '';
+    const nextUrl = `${pathname}${nextSearch}#admin`;
+    window.history.replaceState(null, '', nextUrl);
+  } catch {
+    // ignore history restrictions in non-browser/test environments
+  }
+}
+
 function isNetworkFailureMessage(msg?: string): boolean {
   if (!isNetworkOnline()) return true;
   if (!msg) return false;
   return /failed to fetch|network|err_internet|err_name_not_resolved|load failed|fetcherror|timed out|timeout/i.test(
+    msg
+  );
+}
+
+function isSessionMissingMessage(msg?: string): boolean {
+  if (!msg) return false;
+  return /auth session missing|session_not_found|session missing|session from session_id claim|session.*does not exist/i.test(
     msg
   );
 }
@@ -1999,11 +2071,7 @@ export function isRecoveryJwtSession(accessToken?: string | null): boolean {
   }
 }
 
-/**
- * Validates that an active Supabase recovery session belongs to an authorized active Admin/Super Admin
- * (never grants access to regular users or bypasses MFA).
- */
-export async function verifyRecoverySessionAdminAccess(): Promise<{
+export interface RecoverySessionVerificationResult {
   valid: boolean;
   email?: string;
   userId?: string;
@@ -2011,7 +2079,67 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
   requiresMfaStepUp?: boolean;
   mfaStatus?: MfaAssuranceStatus;
   error?: string;
-}> {
+}
+
+async function ensureRecoverySessionPersisted(
+  supabase: NonNullable<ReturnType<typeof getSupabase>>,
+  candidateSession: Session | null | undefined
+): Promise<{ session: Session | null; error?: string }> {
+  let resolved = candidateSession || null;
+  if (!resolved?.access_token) {
+    const { data: current } = await supabase.auth.getSession();
+    resolved = current?.session || null;
+  }
+  if (!resolved?.access_token || !resolved?.user) {
+    return {
+      session: null,
+      error:
+        'Auth session missing! Password recovery session could not be established. Please request a new reset email and open the link in the same browser.',
+    };
+  }
+
+  // Ensure Supabase storage actually holds this exact recovery session before calling getUser()/updateUser()
+  const { data: storedData } = await supabase.auth.getSession();
+  if (
+    storedData?.session?.access_token !== resolved.access_token &&
+    resolved.refresh_token
+  ) {
+    const { data: synced, error: syncErr } = await supabase.auth.setSession({
+      access_token: resolved.access_token,
+      refresh_token: resolved.refresh_token,
+    });
+    if (syncErr || !synced?.session?.access_token) {
+      return {
+        session: null,
+        error:
+          syncErr?.message ||
+          'Auth session missing! Unable to persist recovery session. Please request a new recovery email.',
+      };
+    }
+    resolved = synced.session;
+  }
+
+  return { session: resolved };
+}
+
+let inFlightRecoveryVerification: Promise<RecoverySessionVerificationResult> | null = null;
+
+/**
+ * Validates that an active Supabase recovery session belongs to an authorized active Admin/Super Admin
+ * (never grants access to regular users or bypasses MFA).
+ */
+export async function verifyRecoverySessionAdminAccess(): Promise<RecoverySessionVerificationResult> {
+  if (inFlightRecoveryVerification) {
+    return inFlightRecoveryVerification;
+  }
+  const run = runVerifyRecoverySessionAdminAccess().finally(() => {
+    inFlightRecoveryVerification = null;
+  });
+  inFlightRecoveryVerification = run;
+  return run;
+}
+
+async function runVerifyRecoverySessionAdminAccess(): Promise<RecoverySessionVerificationResult> {
   if (!isNetworkOnline()) {
     return {
       valid: false,
@@ -2032,83 +2160,140 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
   clearLocalAdminSessionState();
 
   try {
-    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-    let sessionUser = sessionData?.session?.user;
-    let callbackExchangeError: string | null = null;
-    let callbackExchangeDeniedCode: 'network_or_config' | undefined;
+    // 1. Inspect fresh URL recovery callback parameters BEFORE trusting any pre-existing localStorage session
+    let code: string | null = null;
+    let tokenHash: string | null = null;
+    let typeParam = '';
+    let accessToken: string | null = null;
+    let refreshToken: string | null = null;
+    let isRecoveryHint = false;
+    let urlCallbackState: ReturnType<typeof extractRecoveryCallbackState> = {
+      isRecoveryCallback: false,
+      hasRecoveryError: false,
+    };
 
-    // Inspect fresh URL recovery callbacks FIRST so a stale existing session cannot hijack recovery.
     if (
       typeof window !== 'undefined' &&
       (window.location?.search || window.location?.hash)
     ) {
+      urlCallbackState = extractRecoveryCallbackState(window.location.search, window.location.hash);
       const sp = new URLSearchParams(window.location.search || '');
       const rawHash = (window.location.hash || '').replace(/^#/, '');
       const hp = new URLSearchParams(rawHash.includes('=') ? rawHash : '');
 
-      const code = sp.get('code');
-      const tokenHash = sp.get('token_hash');
-      const typeParam = (sp.get('type') || hp.get('type') || '').toLowerCase();
-      const accessToken = hp.get('access_token');
-      const refreshToken = hp.get('refresh_token');
-      const isRecoveryHint = sp.get('admin_recovery') === '1' || typeParam === 'recovery';
+      code = sp.get('code');
+      tokenHash = sp.get('token_hash');
+      typeParam = (sp.get('type') || hp.get('type') || '').toLowerCase();
+      accessToken = hp.get('access_token');
+      refreshToken = hp.get('refresh_token');
+      isRecoveryHint = sp.get('admin_recovery') === '1' || typeParam === 'recovery';
 
-      if (tokenHash && isRecoveryHint) {
-        const otpKey = `otp:${tokenHash}`;
-        if (!handledRecoveryExchangeKeys.has(otpKey)) {
-          const { data: verified, error: verifyErr } = await supabase.auth.verifyOtp({
-            token_hash: tokenHash,
-            type: 'recovery',
-          });
-          if (verifyErr) {
-            callbackExchangeError = verifyErr.message || 'Recovery token verification failed.';
-            if (isNetworkFailureMessage(callbackExchangeError)) {
-              callbackExchangeDeniedCode = 'network_or_config';
-            }
-            return {
-              valid: false,
-              deniedCode: callbackExchangeDeniedCode,
-              error: callbackExchangeError,
-            };
-          }
-          handledRecoveryExchangeKeys.add(otpKey);
-          sessionUser = verified?.session?.user || verified?.user || undefined;
-          if (!sessionUser) {
-            const { data: refreshed } = await supabase.auth.getSession();
-            sessionUser = refreshed?.session?.user;
-          }
+      if (urlCallbackState.hasRecoveryError) {
+        stripSensitiveRecoveryParamsFromUrl();
+        return {
+          valid: false,
+          error:
+            urlCallbackState.errorMessage ||
+            'Invalid or expired password recovery link. Please request a new recovery email.',
+        };
+      }
+    }
+
+    // 2. Allow Supabase GoTrue initialization (initializePromise) to settle before running verifyOtp/exchangeCode
+    // so an older expired localStorage session refresh failure cannot race and wipe the new recovery session.
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    let activeSession: Session | null = null;
+    let callbackExchangeError: string | null = null;
+    let callbackExchangeDeniedCode: 'network_or_config' | undefined;
+
+    if (tokenHash && isRecoveryHint) {
+      const otpKey = `otp:${tokenHash}`;
+      if (hasHandledRecoveryExchangeKey(otpKey)) {
+        if (sessionData?.session?.access_token && sessionData.session.user) {
+          activeSession = sessionData.session;
+          stripSensitiveRecoveryParamsFromUrl();
+        } else {
+          stripSensitiveRecoveryParamsFromUrl();
+          return {
+            valid: false,
+            error:
+              'This password recovery link has already been used and its session is no longer active. Please request a new recovery email.',
+          };
         }
-      } else if (code && isRecoveryHint) {
-        const pkceKey = `pkce:${code}`;
-        if (!handledRecoveryExchangeKeys.has(pkceKey)) {
-          const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
-          if (exchangeErr) {
-            const msg = exchangeErr.message || 'Recovery code verification failed.';
-            callbackExchangeError = /code verifier|both auth code and code verifier/i.test(msg)
-              ? 'This recovery link must be opened in the same browser where you requested it (PKCE verification failed). Please request a new reset email here.'
-              : msg;
-            if (isNetworkFailureMessage(msg)) {
-              callbackExchangeDeniedCode = 'network_or_config';
-            }
-            return {
-              valid: false,
-              deniedCode: callbackExchangeDeniedCode,
-              error: callbackExchangeError,
-            };
+      } else {
+        const { data: verified, error: verifyErr } = await supabase.auth.verifyOtp({
+          token_hash: tokenHash,
+          type: 'recovery',
+        });
+        if (verifyErr) {
+          callbackExchangeError = verifyErr.message || 'Recovery token verification failed.';
+          if (isNetworkFailureMessage(callbackExchangeError)) {
+            callbackExchangeDeniedCode = 'network_or_config';
           }
-          handledRecoveryExchangeKeys.add(pkceKey);
-          sessionUser = exchanged?.session?.user || exchanged?.user || undefined;
-          if (!sessionUser) {
-            const { data: refreshed } = await supabase.auth.getSession();
-            sessionUser = refreshed?.session?.user;
-          }
+          return {
+            valid: false,
+            deniedCode: callbackExchangeDeniedCode,
+            error: callbackExchangeError,
+          };
         }
-      } else if (
-        accessToken &&
-        refreshToken &&
-        isRecoveryHint &&
-        sessionData?.session?.access_token !== accessToken
-      ) {
+        const persisted = await ensureRecoverySessionPersisted(supabase, verified?.session);
+        if (!persisted.session) {
+          return {
+            valid: false,
+            error: persisted.error,
+          };
+        }
+        markHandledRecoveryExchangeKey(otpKey);
+        markPasswordRecoveryObserved();
+        activeSession = persisted.session;
+        stripSensitiveRecoveryParamsFromUrl();
+      }
+    } else if (code && isRecoveryHint) {
+      const pkceKey = `pkce:${code}`;
+      if (hasHandledRecoveryExchangeKey(pkceKey)) {
+        if (sessionData?.session?.access_token && sessionData.session.user) {
+          activeSession = sessionData.session;
+          stripSensitiveRecoveryParamsFromUrl();
+        } else {
+          stripSensitiveRecoveryParamsFromUrl();
+          return {
+            valid: false,
+            error:
+              'This password recovery link has already been used and its session is no longer active. Please request a new recovery email.',
+          };
+        }
+      } else {
+        const { data: exchanged, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+        if (exchangeErr) {
+          const msg = exchangeErr.message || 'Recovery code verification failed.';
+          callbackExchangeError = /code verifier|both auth code and code verifier/i.test(msg)
+            ? 'This recovery link must be opened in the same browser where you requested it (PKCE verification failed). Please request a new reset email here.'
+            : msg;
+          if (isNetworkFailureMessage(msg)) {
+            callbackExchangeDeniedCode = 'network_or_config';
+          }
+          return {
+            valid: false,
+            deniedCode: callbackExchangeDeniedCode,
+            error: callbackExchangeError,
+          };
+        }
+        const persisted = await ensureRecoverySessionPersisted(supabase, exchanged?.session);
+        if (!persisted.session) {
+          return {
+            valid: false,
+            error: persisted.error,
+          };
+        }
+        markHandledRecoveryExchangeKey(pkceKey);
+        markPasswordRecoveryObserved();
+        activeSession = persisted.session;
+        stripSensitiveRecoveryParamsFromUrl();
+      }
+    } else if (accessToken && refreshToken && isRecoveryHint) {
+      if (sessionData?.session?.access_token === accessToken && sessionData.session.user) {
+        activeSession = sessionData.session;
+      } else {
         const { data: hydrated, error: hydrateErr } = await supabase.auth.setSession({
           access_token: accessToken,
           refresh_token: refreshToken,
@@ -2124,31 +2309,66 @@ export async function verifyRecoverySessionAdminAccess(): Promise<{
             error: callbackExchangeError,
           };
         }
-        sessionUser = hydrated?.session?.user || hydrated?.user || undefined;
-      } else if (accessToken && !refreshToken && isRecoveryHint) {
-        return {
-          valid: false,
-          error: 'Incomplete password recovery token in URL. Please request a new recovery email.',
-        };
+        const persisted = await ensureRecoverySessionPersisted(supabase, hydrated?.session);
+        if (!persisted.session) {
+          return {
+            valid: false,
+            error: persisted.error,
+          };
+        }
+        activeSession = persisted.session;
+      }
+      markPasswordRecoveryObserved();
+      stripSensitiveRecoveryParamsFromUrl();
+    } else if (accessToken && !refreshToken && isRecoveryHint) {
+      return {
+        valid: false,
+        error: 'Incomplete password recovery token in URL. Please request a new recovery email.',
+      };
+    } else {
+      // No fresh URL credentials: reuse an already-established recovery session (e.g., after GoTrue _initialize,
+      // on browser refresh mid-recovery, or when submitting the new password form).
+      activeSession = sessionData?.session || null;
+      if (
+        activeSession?.access_token &&
+        activeSession.refresh_token &&
+        activeSession.expires_at &&
+        activeSession.expires_at * 1000 <= Date.now() + 30_000
+      ) {
+        const { data: refreshedData, error: refreshErr } = await supabase.auth.refreshSession({
+          refresh_token: activeSession.refresh_token,
+        });
+        if (!refreshErr && refreshedData?.session?.access_token) {
+          activeSession = refreshedData.session;
+        }
       }
     }
 
-    if ((sessionErr && !sessionUser) || !sessionUser) {
+    if ((sessionErr && !activeSession?.access_token) || !activeSession?.access_token || !activeSession?.user) {
       return {
         valid: false,
         deniedCode: callbackExchangeDeniedCode,
         error:
           callbackExchangeError ||
-          'No active password recovery session found. Please open the link from your email or request a new reset email.',
+          'Auth session missing! No active password recovery session found. Please open the link from your email or request a new reset email.',
       };
     }
 
+    markPasswordRecoveryObserved();
+
     // Confirm authoritative user identity & email_confirmed_at with Supabase Auth server
-    let verifiedUser = sessionUser;
+    let verifiedUser = activeSession.user;
     try {
       const { data: userRes, error: userErr } = await supabase.auth.getUser();
       if (userErr) {
         const errMsg = userErr.message || 'Recovery session is invalid or expired. Please request a new reset email.';
+        if (isSessionMissingMessage(errMsg)) {
+          return {
+            valid: false,
+            error:
+              'Auth session missing! Your Supabase recovery session has expired or is no longer active. Please request a new recovery email.',
+          };
+        }
         return {
           valid: false,
           deniedCode: isNetworkFailureMessage(errMsg) ? 'network_or_config' : undefined,
@@ -2231,8 +2451,8 @@ export async function stepUpRecoveryTotp(
   try {
     const { data: sessionData } = await supabase.auth.getSession();
     const sessionUser = sessionData?.session?.user;
-    if (!sessionUser) {
-      return { success: false, error: 'Recovery session expired. Please request a new reset link.' };
+    if (!sessionUser || !sessionData?.session?.access_token) {
+      return { success: false, error: 'Auth session missing! Recovery session expired. Please request a new reset link.' };
     }
     const roleInfo = await verifyUserAdminRole(sessionUser);
     if (!roleInfo.isAdmin || !roleInfo.isActive) {
@@ -2303,10 +2523,27 @@ export async function completeAdminPasswordRecovery(newPassword: string): Promis
       };
     }
 
+    // Confirm the recovery session token is still present in Supabase Auth storage right before updateUser()
+    const { data: preUpdateSession, error: preUpdateErr } = await supabase.auth.getSession();
+    if (preUpdateErr || !preUpdateSession?.session?.access_token) {
+      return {
+        success: false,
+        error:
+          'Auth session missing! Your Supabase recovery session expired before updating your password. Please request a new reset email.',
+      };
+    }
+
     const { error } = await supabase.auth.updateUser({ password: newPassword });
     if (error) {
       const msg = error.message || 'Unable to update password.';
       const msgLower = msg.toLowerCase();
+      if (isSessionMissingMessage(msg)) {
+        return {
+          success: false,
+          error:
+            'Auth session missing! Your Supabase recovery session is missing or expired. Please request a new recovery email.',
+        };
+      }
       if (/aal2|insufficient_aal|mfa/i.test(msgLower) && check.mfaStatus?.verifiedTotpFactors.length) {
         return {
           success: false,
@@ -2325,7 +2562,8 @@ export async function completeAdminPasswordRecovery(newPassword: string): Promis
       return { success: false, error: msg };
     }
 
-    handledRecoveryExchangeKeys.clear();
+    clearHandledRecoveryExchangeKeys();
+    clearPasswordRecoveryObserved();
     clearLocalAdminSessionState();
 
     // Preserve authenticated session and enforce strict Admin RBAC + AAL2 MFA check

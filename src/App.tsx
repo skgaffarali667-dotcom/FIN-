@@ -15,6 +15,7 @@ import {
   clearPasswordRecoveryObserved,
   getSupabase,
   isNetworkOnline,
+  markPasswordRecoveryObserved,
   wasPasswordRecoveryEventObserved,
 } from './lib/supabase';
 import {
@@ -35,7 +36,9 @@ const INITIAL_HAS_ADMIN_RECOVERY_QUERY =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search.replace(/^\?/, '')).get('admin_recovery') === '1';
 const INITIAL_RECOVERY_ACTIVE =
-  INITIAL_RECOVERY_STATE.isRecoveryCallback || wasPasswordRecoveryEventObserved();
+  INITIAL_RECOVERY_STATE.isRecoveryCallback ||
+  INITIAL_HAS_ADMIN_RECOVERY_QUERY ||
+  wasPasswordRecoveryEventObserved();
 
 export default function App() {
   const [isAdminView, setIsAdminView] = useState(INITIAL_RECOVERY_ACTIVE);
@@ -125,18 +128,24 @@ export default function App() {
     const supabase = getSupabase();
 
     if (INITIAL_RECOVERY_ACTIVE) {
+      markPasswordRecoveryObserved();
       isPasswordRecoveryRef.current = true;
       setIsPasswordRecoveryMode(true);
       setIsAdminView(true);
-      if (INITIAL_RECOVERY_STATE.hasRecoveryError && typeof window !== 'undefined') {
+      if (
+        INITIAL_RECOVERY_STATE.hasRecoveryError &&
+        typeof window !== 'undefined' &&
+        window.history?.replaceState
+      ) {
         window.history.replaceState(null, '', `${window.location.pathname}#admin`);
       }
-    } else if (INITIAL_HAS_ADMIN_RECOVERY_QUERY && supabase) {
+    } else if (supabase) {
       void supabase.auth.getSession().then(({ data }) => {
         if (
           wasPasswordRecoveryEventObserved() ||
           isRecoveryJwtSession(data?.session?.access_token)
         ) {
+          markPasswordRecoveryObserved();
           isPasswordRecoveryRef.current = true;
           setIsPasswordRecoveryMode(true);
           setPasswordRecoveryError(null);
@@ -156,6 +165,7 @@ export default function App() {
     if (supabase) {
       const { data: listener } = supabase.auth.onAuthStateChange(async (event, session) => {
         if (event === 'PASSWORD_RECOVERY') {
+          markPasswordRecoveryObserved();
           isPasswordRecoveryRef.current = true;
           setIsPasswordRecoveryMode(true);
           setPasswordRecoveryError(null);
@@ -273,16 +283,7 @@ export default function App() {
     window.location.hash = '';
   };
 
-  if (isLoading && releases.length === 0) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500 gap-3 text-sm">
-        <Loader2 className="w-5 h-5 text-blue-600 animate-spin" />
-        <span>Loading FINVOYAGE APK Portal...</span>
-      </div>
-    );
-  }
-
-  // Admin Area — Strict AAL2 MFA Gate (never mount AdminDashboard without verified AAL2 adminContext)
+  // Mount AdminAuthView immediately (do not wait on public releases fetch during password recovery or sign-in)
   if (isAdminView) {
     if (!adminUser || !adminContext || adminContext.aal !== 'aal2') {
       return (
@@ -314,7 +315,7 @@ export default function App() {
               setIsPasswordRecoveryMode(false);
               setPasswordRecoveryError(null);
               setIsAdminView(false);
-              if (typeof window !== 'undefined') {
+              if (typeof window !== 'undefined' && window.history?.replaceState) {
                 window.history.replaceState(null, '', window.location.pathname);
               }
             }}
@@ -322,6 +323,19 @@ export default function App() {
         </>
       );
     }
+  }
+
+  if (isLoading && releases.length === 0) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500 gap-3 text-sm">
+        <Loader2 className="w-5 h-5 text-blue-600 animate-spin" />
+        <span>Loading FINVOYAGE APK Portal...</span>
+      </div>
+    );
+  }
+
+  // Admin Area — Strict AAL2 MFA Gate (never mount AdminDashboard without verified AAL2 adminContext)
+  if (isAdminView && adminUser && adminContext && adminContext.aal === 'aal2') {
 
     return (
       <>

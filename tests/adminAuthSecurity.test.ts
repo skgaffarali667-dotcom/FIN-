@@ -2602,6 +2602,332 @@ test('Scenario 23: Complete Super Admin recovery flow (PKCE over stale session, 
   }
 });
 
+test('Scenario 24: Auth session lifecycle hardening (valid session, missing session, refresh mid-recovery, old session override, concurrent callbacks, expired/session_not_found, and Bearer token on updateUser)', async () => {
+  const verifiedSuperId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const superEmail = 'skimraiali786@gmail.com';
+  const regularId = 'cccccccc-3333-4333-8333-333333333333';
+
+  const superRecoveryJwt = createFakeJwt({
+    sub: verifiedSuperId,
+    email: superEmail,
+    aal: 'aal1',
+    amr: [{ method: 'recovery', timestamp: Math.floor(Date.now() / 1000) }],
+  });
+  const superAal2Jwt = createFakeJwt({
+    sub: verifiedSuperId,
+    email: superEmail,
+    aal: 'aal2',
+    amr: [
+      { method: 'recovery', timestamp: Math.floor(Date.now() / 1000) },
+      { method: 'totp', timestamp: Math.floor(Date.now() / 1000) },
+    ],
+  });
+  const staleRegularJwt = createFakeJwt({
+    sub: regularId,
+    email: 'player@finvoyage.xyz',
+    aal: 'aal1',
+  });
+
+  let verifyOtpCount = 0;
+  let pkceCount = 0;
+  let updateUserCount = 0;
+  let updateUserAuthHeader = '';
+  let lastUpdatedPassword = '';
+  let serverErrorMode: 'none' | 'session_not_found_getuser' | 'session_not_found_update' | 'verify_missing_session' = 'none';
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    const method = (init?.method || 'GET').toUpperCase();
+    const headers = new Headers(init?.headers || {});
+    const authHeader = headers.get('authorization') || headers.get('Authorization') || '';
+
+    if (url.includes('/auth/v1/verify')) {
+      verifyOtpCount += 1;
+      if (verifyOtpCount > 1) {
+        return {
+          status: 403,
+          body: { error: 'otp_expired', error_description: 'Token already consumed' },
+        };
+      }
+      if (serverErrorMode === 'verify_missing_session') {
+        return {
+          status: 200,
+          body: {
+            user: {
+              id: verifiedSuperId,
+              email: superEmail,
+              email_confirmed_at: '2026-01-01T00:00:00Z',
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          access_token: superRecoveryJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'rec-refresh-1',
+          user: {
+            id: verifiedSuperId,
+            email: superEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Verified Super Admin' },
+            factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+
+    if (url.includes('/auth/v1/token') && url.includes('grant_type=pkce')) {
+      pkceCount += 1;
+      if (pkceCount > 1) {
+        return { status: 400, body: { error: 'invalid_grant', error_description: 'Code already exchanged' } };
+      }
+      return {
+        status: 200,
+        body: {
+          access_token: superRecoveryJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'pkce-rec-refresh-1',
+          user: {
+            id: verifiedSuperId,
+            email: superEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Verified Super Admin' },
+            factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+
+    if (url.includes('/auth/v1/user')) {
+      if (serverErrorMode === 'session_not_found_getuser' && method === 'GET') {
+        return { status: 403, body: { code: 'session_not_found', msg: 'Session from session_id claim in JWT does not exist' } };
+      }
+      if (method === 'PUT') {
+        if (serverErrorMode === 'session_not_found_update') {
+          return { status: 403, body: { code: 'session_not_found', msg: 'Session from session_id claim in JWT does not exist' } };
+        }
+        updateUserCount += 1;
+        updateUserAuthHeader = authHeader;
+        const body = JSON.parse(String(init?.body || '{}'));
+        lastUpdatedPassword = body.password || '';
+      }
+      return {
+        status: 200,
+        body: {
+          id: verifiedSuperId,
+          email: superEmail,
+          email_confirmed_at: '2026-01-01T00:00:00Z',
+          app_metadata: {},
+          user_metadata: { full_name: 'Verified Super Admin' },
+          factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+        },
+      };
+    }
+
+    if (url.includes('/auth/v1/factors/totp-super-1/challenge')) {
+      return { status: 200, body: { id: 'chal-24', type: 'totp', expires_at: 9999999999 } };
+    }
+    if (url.includes('/auth/v1/factors/totp-super-1/verify')) {
+      return {
+        status: 200,
+        body: {
+          access_token: superAal2Jwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'aal2-rec-refresh',
+          user: {
+            id: verifiedSuperId,
+            email: superEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Verified Super Admin' },
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return {
+        status: 200,
+        body: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified', friendly_name: 'Primary Authenticator' }],
+      };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties: { id: {}, identifier: {}, full_name: {}, role: {}, is_active: {}, permissions: {} },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: [
+          {
+            id: verifiedSuperId,
+            identifier: superEmail,
+            full_name: 'Verified Super Admin',
+            role: 'super_admin',
+            is_active: true,
+            permissions: { dashboard: true },
+          },
+        ],
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  const originalWindow = (globalThis as any).window;
+  try {
+    const {
+      verifyRecoverySessionAdminAccess,
+      completeAdminPasswordRecovery,
+      signOutAdmin,
+    } = await import('../src/lib/authService');
+    const { getSupabase, wasPasswordRecoveryEventObserved } = await import('../src/lib/supabase');
+    const sb = getSupabase()!;
+
+    // 1. Missing session: explicit clear error, zero fabricated session, updateUser never called
+    await signOutAdmin();
+    (globalThis as any).window = {
+      location: { origin: 'https://finvoyage.xyz', pathname: '/', search: '?admin_recovery=1', hash: '' },
+    };
+    const missingRes = await verifyRecoverySessionAdminAccess();
+    assert.equal(missingRes.valid, false);
+    assert.match(missingRes.error || '', /Auth session missing/i);
+    const missingUpdate = await completeAdminPasswordRecovery('StrongPass#2026');
+    assert.equal(missingUpdate.success, false);
+    assert.match(missingUpdate.error || '', /Auth session missing/i);
+    assert.equal(updateUserCount, 0);
+
+    // 2. Old localStorage session (stale regular user JWT + expired 12h admin marker) + concurrent repeated callbacks
+    await sb.auth.setSession({ access_token: staleRegularJwt, refresh_token: 'stale-reg-refresh' });
+    localStorage.setItem(
+      'finvoyage_admin_session',
+      JSON.stringify({ email: superEmail, id: verifiedSuperId, expiresAt: Date.now() - 10_000 })
+    );
+    let replacedUrlTo = '';
+    const windowLocation = {
+      origin: 'https://finvoyage.xyz',
+      pathname: '/',
+      search: '?admin_recovery=1&token_hash=one-time-otp-24&type=recovery',
+      hash: '',
+    };
+    (globalThis as any).window = {
+      location: windowLocation,
+      history: {
+        replaceState(_s: unknown, _t: string, nextUrl: string) {
+          replacedUrlTo = nextUrl;
+          const parsed = new URL(nextUrl, 'https://finvoyage.xyz');
+          windowLocation.pathname = parsed.pathname;
+          windowLocation.search = parsed.search;
+          windowLocation.hash = parsed.hash;
+        },
+      },
+    };
+
+    const [concurrent1, concurrent2] = await Promise.all([
+      verifyRecoverySessionAdminAccess(),
+      verifyRecoverySessionAdminAccess(),
+    ]);
+    assert.equal(verifyOtpCount, 1, 'Concurrent callback calls must only consume single-use token_hash once');
+    assert.equal(concurrent1.valid, true);
+    assert.equal(concurrent2.valid, true);
+    assert.equal(concurrent1.userId, verifiedSuperId);
+    assert.equal(replacedUrlTo, '/?admin_recovery=1#admin', 'Sensitive token_hash stripped while preserving ?admin_recovery=1 until password update');
+    assert.equal(wasPasswordRecoveryEventObserved(), true);
+
+    // 3. Simulated browser refresh mid-recovery (URL is now /?admin_recovery=1#admin; session persists across refresh)
+    const refreshCheck = await verifyRecoverySessionAdminAccess();
+    assert.equal(refreshCheck.valid, true);
+    assert.equal(verifyOtpCount, 1, 'Browser refresh must reuse active recovery session without re-verifying token_hash');
+
+    // 4. Repeated callback even if URL still had token_hash (e.g., if user reloaded history entry before replaceState)
+    windowLocation.search = '?admin_recovery=1&token_hash=one-time-otp-24&type=recovery';
+    const repeatedSameHash = await verifyRecoverySessionAdminAccess();
+    assert.equal(repeatedSameHash.valid, true);
+    assert.equal(verifyOtpCount, 1, 'Handled exchange key in sessionStorage must prevent double-consumption');
+
+    // 5. Password update via supabase.auth.updateUser({ password }) uses the established recovery Bearer JWT
+    const updatedRes = await completeAdminPasswordRecovery('Verified#Super2026');
+    assert.equal(updatedRes.success, true);
+    assert.equal(updateUserCount, 1);
+    assert.equal(lastUpdatedPassword, 'Verified#Super2026');
+    assert.equal(updateUserAuthHeader, `Bearer ${superRecoveryJwt}`);
+    assert.equal(updatedRes.requiresMfaStepUp, true);
+    assert.equal(updatedRes.mfaMode, 'challenge');
+    assert.equal(wasPasswordRecoveryEventObserved(), false, 'Recovery flow marker cleared after password update');
+
+    // 6. Verify PKCE code callback replaces an old session and never double-exchanges
+    await signOutAdmin();
+    await sb.auth.setSession({ access_token: staleRegularJwt, refresh_token: 'stale-reg-refresh-2' });
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1&code=pkce-once-24',
+        hash: '',
+      },
+    };
+    const pkceFirst = await verifyRecoverySessionAdminAccess();
+    const pkceSecond = await verifyRecoverySessionAdminAccess();
+    assert.equal(pkceCount, 1);
+    assert.equal(pkceFirst.valid, true);
+    assert.equal(pkceSecond.valid, true);
+
+    // 7. Server returns user without session or session_not_found -> fail explicitly with Auth session missing message
+    await signOutAdmin();
+    verifyOtpCount = 0;
+    serverErrorMode = 'verify_missing_session';
+    (globalThis as any).window = {
+      location: {
+        origin: 'https://finvoyage.xyz',
+        pathname: '/',
+        search: '?admin_recovery=1&token_hash=missing-sess-hash&type=recovery',
+        hash: '',
+      },
+    };
+    const missingSessVerify = await verifyRecoverySessionAdminAccess();
+    assert.equal(missingSessVerify.valid, false);
+    assert.match(missingSessVerify.error || '', /Auth session missing/i);
+
+    serverErrorMode = 'session_not_found_getuser';
+    await sb.auth.setSession({ access_token: superRecoveryJwt, refresh_token: 'rec-refresh-1' });
+    (globalThis as any).window = {
+      location: { origin: 'https://finvoyage.xyz', pathname: '/', search: '?admin_recovery=1', hash: '' },
+    };
+    const revokedGetUser = await verifyRecoverySessionAdminAccess();
+    assert.equal(revokedGetUser.valid, false);
+    assert.match(revokedGetUser.error || '', /Auth session missing/i);
+
+    serverErrorMode = 'session_not_found_update';
+    await sb.auth.setSession({ access_token: superRecoveryJwt, refresh_token: 'rec-refresh-1' });
+    const revokedUpdate = await completeAdminPasswordRecovery('AnotherStrong#2026');
+    assert.equal(revokedUpdate.success, false);
+    assert.match(revokedUpdate.error || '', /Auth session missing/i);
+
+    // 8. Verify App.tsx and AdminAuthView.tsx stay wired cleanly for recovery & refresh persistence
+    const appSrc = readProjectFile('src/App.tsx');
+    assert.match(appSrc, /INITIAL_HAS_ADMIN_RECOVERY_QUERY/);
+    assert.match(appSrc, /markPasswordRecoveryObserved/);
+    const authViewSrc = readProjectFile('src/components/admin/AdminAuthView.tsx');
+    assert.doesNotMatch(authViewSrc, /verifyRecoverySessionAdminAccess\(\)\.then[\s\S]{0,160}replaceState/);
+  } finally {
+    (globalThis as any).window = originalWindow;
+    await cleanup();
+  }
+});
+
+
 
 
 
