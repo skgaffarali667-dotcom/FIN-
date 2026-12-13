@@ -2,23 +2,21 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import * as bcrypt from 'https://deno.land/x/bcrypt@v0.4.1/mod.ts';
 
 /**
- * FINVOYAGE Server-Side Legacy APK Auth Bridge (`mobile-auth-bridge`)
+ * FINVOYAGE Server-Side Legacy APK Auth & Mandatory Referral Registration Bridge
+ * (`mobile-auth-bridge`)
  * ============================================================================
  * Purpose:
- *   Allows the ~51 existing Android APK users in `public.fundora_users`
- *   (who registered with `mobile` + `password_hash`) to obtain a verified
- *   Supabase Auth JWT session (`access_token` / `refresh_token`) WITHOUT:
- *   - deleting or recreating any existing `fundora_users` row
- *   - altering `id`, `mobile`, `password_hash`, `wallet_balance`, `total_earning`, or `referred_by`
- *   - exposing `password_hash` or `SUPABASE_SERVICE_ROLE_KEY` to client apps
- *
- * Security Rules:
- *   - Runs strictly on Supabase Edge Functions (Deno) with `SUPABASE_SERVICE_ROLE_KEY`
- *   - Validates password against `fundora_users.password_hash` (bcrypt or SHA-256 hex)
- *   - Rejects disabled/blocked/deactivated accounts
- *   - Links `fundora_users.auth_user_id` ONLY when currently NULL
- *   - Uses a deterministic synthetic Auth email (`u_<digits>@auth.finvoyage.in`) for Supabase Auth
- *     without modifying the user's real mobile or profile fields
+ *   1. Allows existing Android APK users in `public.fundora_users`
+ *      (`mobile` + `password_hash`) to obtain a verified Supabase Auth JWT session
+ *      without altering `id`, `mobile`, `password_hash`, `wallet_balance`,
+ *      `total_earning`, or existing `referred_by` / `is_legacy_user` history.
+ *   2. Enforces Mandatory Referral Registration for all `mode === 'signup'` requests:
+ *      - Requires a valid, active, non-blocked, non-deactivated Sponsor Referral Number
+ *      - Rejects missing, invalid, disabled, or self-referring Referral Numbers
+ *      - Generates a permanent unique `FV100001+` Referral Number for every new user
+ *      - Binds `referred_by` + `referred_by_user_id` + `public.referrals` ledger
+ *      - Prevents client manipulation of `wallet_balance`, `role`, `is_root_user`, or `referred_by_user_id`
+ *      - Never exposes `password_hash` or `SUPABASE_SERVICE_ROLE_KEY`
  * ============================================================================
  */
 
@@ -39,11 +37,32 @@ function digitsOnly(raw: string): string {
   return raw.replace(/\D/g, '');
 }
 
+// Lightweight sliding-window rate limiter per IP/mobile to protect login & signup endpoints
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_REQUESTS = 20;
+const rateBuckets = new Map<string, number[]>();
+
+function isRateLimited(key: string): boolean {
+  const now = Date.now();
+  const timestamps = (rateBuckets.get(key) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+  if (timestamps.length >= RATE_MAX_REQUESTS) {
+    rateBuckets.set(key, timestamps);
+    return true;
+  }
+  timestamps.push(now);
+  rateBuckets.set(key, timestamps);
+  if (rateBuckets.size > 2000) {
+    const oldestKey = rateBuckets.keys().next().value;
+    if (oldestKey) rateBuckets.delete(oldestKey);
+  }
+  return false;
+}
+
 async function sha256Hex(input: string): Promise<string> {
   const buf = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(digest))
-    .map(b => b.toString(16).padStart(2, '0'))
+    .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 }
 
@@ -75,7 +94,6 @@ async function verifyStoredPassword(plain: string, storedHash: string): Promise<
     return constantTimeEqual(computed.toLowerCase(), hash.toLowerCase());
   }
 
-  // Fail closed on unknown/empty hash formats
   return false;
 }
 
@@ -97,6 +115,134 @@ async function findAuthUserByEmail(
     if (users.length < perPage) return null;
     page += 1;
   }
+}
+
+interface ResolvedSponsor {
+  id: number | string;
+  mobile: string;
+  full_name: string;
+  canonical_code: string;
+  is_active: boolean;
+  is_blocked: boolean;
+  is_deactivated: boolean;
+  referral_status: string;
+}
+
+async function resolveSponsorByReferralNumber(
+  serviceClient: ReturnType<typeof createClient>,
+  rawCode: string
+): Promise<{ sponsor: ResolvedSponsor | null; errorReason?: string; httpStatus?: number }> {
+  const sanitized = rawCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!sanitized || sanitized.length < 3 || sanitized.length > 32) {
+    return {
+      sponsor: null,
+      errorReason: 'Invalid Referral Number format. Enter a valid sponsor code (e.g. FV100001).',
+      httpStatus: 400,
+    };
+  }
+
+  // Query by canonical referral_code or legacy FV-<id> without raw injection
+  const filters = [`referral_code.ilike.${sanitized}`];
+  const fvIdMatch = sanitized.match(/^FV-(\d+)$/);
+  if (fvIdMatch) {
+    filters.push(`id.eq.${fvIdMatch[1]}`);
+  }
+
+  const { data: candidates, error } = await serviceClient
+    .from('fundora_users')
+    .select(
+      'id, mobile, full_name, referral_code, is_active, is_blocked, is_deactivated, referral_status'
+    )
+    .or(filters.join(','))
+    .limit(5);
+
+  if (error) {
+    return {
+      sponsor: null,
+      errorReason: `Sponsor verification failed: ${error.message}`,
+      httpStatus: 500,
+    };
+  }
+
+  const match = (candidates || []).find((row) => {
+    const rowCode = String((row as { referral_code?: string }).referral_code || '')
+      .trim()
+      .toUpperCase();
+    const rowFvId = `FV-${(row as { id: string | number }).id}`;
+    return rowCode === sanitized || rowFvId === sanitized;
+  }) as Record<string, unknown> | undefined;
+
+  if (!match) {
+    return {
+      sponsor: null,
+      errorReason: 'Invalid Referral Number. Sponsor account not found.',
+      httpStatus: 400,
+    };
+  }
+
+  const isActive = match.is_active !== false;
+  const isBlocked = match.is_blocked === true;
+  const isDeactivated = match.is_deactivated === true;
+  const referralStatus = String(match.referral_status || 'active').toLowerCase().trim();
+
+  if (!isActive || isBlocked || isDeactivated || referralStatus !== 'active') {
+    return {
+      sponsor: null,
+      errorReason: 'This Referral Number is disabled or belongs to an inactive sponsor account.',
+      httpStatus: 403,
+    };
+  }
+
+  return {
+    sponsor: {
+      id: match.id as number | string,
+      mobile: String(match.mobile || ''),
+      full_name: String(match.full_name || 'FINVOYAGE Member'),
+      canonical_code:
+        String(match.referral_code || '').trim().toUpperCase() || `FV-${match.id}`,
+      is_active: isActive,
+      is_blocked: isBlocked,
+      is_deactivated: isDeactivated,
+      referral_status: referralStatus,
+    },
+  };
+}
+
+async function allocateUniqueReferralCode(
+  serviceClient: ReturnType<typeof createClient>
+): Promise<string> {
+  const { data: rpcCode, error: rpcErr } = await serviceClient.rpc(
+    'generate_unique_referral_code'
+  );
+  if (!rpcErr && typeof rpcCode === 'string' && rpcCode.trim()) {
+    return rpcCode.trim().toUpperCase();
+  }
+
+  const { data: existingCodes } = await serviceClient
+    .from('fundora_users')
+    .select('referral_code')
+    .not('referral_code', 'is', null)
+    .limit(5000);
+
+  let maxNum = 100000;
+  const used = new Set<string>();
+  for (const row of existingCodes || []) {
+    const code = String((row as { referral_code?: string }).referral_code || '')
+      .trim()
+      .toUpperCase();
+    if (code) used.add(code);
+    const m = code.match(/^FV(\d{6,12})$/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+
+  let nextNum = maxNum + 1;
+  while (used.has(`FV${nextNum}`)) {
+    nextNum += 1;
+  }
+  return `FV${nextNum}`;
 }
 
 Deno.serve(async (req: Request) => {
@@ -121,6 +267,8 @@ Deno.serve(async (req: Request) => {
     password?: string;
     full_name?: string;
     referred_by?: string;
+    referral_code?: string;
+    referral_number?: string;
   };
   try {
     body = await req.json();
@@ -134,6 +282,14 @@ Deno.serve(async (req: Request) => {
   const cleanDigits = digitsOnly(rawMobile);
   const last10 = cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits;
 
+  const clientIp = (req.headers.get('x-forwarded-for') || 'unknown').split(',')[0].trim();
+  if (isRateLimited(`${mode}:${clientIp}:${last10 || 'anon'}`)) {
+    return jsonResponse(
+      { error: 'Too many requests. Please wait a minute and try again.' },
+      429
+    );
+  }
+
   if (!/^\d{10}$/.test(last10) || !plainPassword) {
     return jsonResponse({ error: 'Valid 10-digit mobile number and password are required.' }, 400);
   }
@@ -144,7 +300,9 @@ Deno.serve(async (req: Request) => {
   const last4 = last10.slice(-4);
   const { data: candidates, error: lookupErr } = await serviceClient
     .from('fundora_users')
-    .select('id, mobile, full_name, password_hash, is_active, is_blocked, is_deactivated, auth_user_id, role')
+    .select(
+      'id, mobile, full_name, password_hash, is_active, is_blocked, is_deactivated, auth_user_id, role, referral_code, referred_by, is_root_user, referral_status'
+    )
     .or(`mobile.eq.${last10},mobile.ilike.%${last10},mobile.ilike.%${last4}`)
     .limit(25);
 
@@ -152,49 +310,138 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: `User lookup failed: ${lookupErr.message}` }, 500);
   }
 
-  let matchedUser = (candidates || []).find(row => {
-    const rowDigits = digitsOnly(String(row.mobile || ''));
+  let matchedUser = (candidates || []).find((row) => {
+    const rowDigits = digitsOnly(String((row as { mobile?: string }).mobile || ''));
     return rowDigits.slice(-10) === last10;
-  });
+  }) as Record<string, unknown> | undefined;
+
+  let signupCreatedNewRow = false;
 
   if (mode === 'signup') {
     if (matchedUser) {
       return jsonResponse({ error: 'An account with this mobile number already exists.' }, 409);
     }
+
+    const cleanName = String(body.full_name || '').trim().slice(0, 120);
+    if (cleanName.length < 2) {
+      return jsonResponse({ error: 'Full name (at least 2 characters) is required.' }, 400);
+    }
+
     if (plainPassword.length < 6) {
       return jsonResponse({ error: 'Password must be at least 6 characters.' }, 400);
     }
-    const cleanName = String(body.full_name || '').trim().slice(0, 120) || 'FINVOYAGE Member';
-    const cleanReferral = String(body.referred_by || '').trim().slice(0, 64) || null;
-    const passwordHash = await bcrypt.hash(plainPassword);
 
-    const { data: insertedUser, error: insertErr } = await serviceClient
-      .from('fundora_users')
-      .insert([
-        {
-          mobile: last10,
-          full_name: cleanName,
-          password_hash: passwordHash,
-          role: 'user',
-          wallet_balance: 0,
-          total_earning: 0,
-          is_active: true,
-          is_blocked: false,
-          is_deactivated: false,
-          account_status: 'active',
-          referred_by: cleanReferral,
-        },
-      ])
-      .select('id, mobile, full_name, password_hash, is_active, is_blocked, is_deactivated, auth_user_id, role')
-      .single();
+    // Mandatory Referral Number enforcement (never optional on public registration)
+    const submittedReferral = String(
+      body.referral_code || body.referral_number || body.referred_by || ''
+    ).trim();
 
-    if (insertErr || !insertedUser) {
+    if (!submittedReferral) {
       return jsonResponse(
-        { error: `Account registration failed: ${insertErr?.message || 'Unable to create profile.'}` },
-        500
+        {
+          error: 'Referral Number is required for registration.',
+          code: 'REFERRAL_REQUIRED',
+        },
+        400
       );
     }
+
+    const sponsorCheck = await resolveSponsorByReferralNumber(serviceClient, submittedReferral);
+    if (!sponsorCheck.sponsor) {
+      return jsonResponse(
+        {
+          error: sponsorCheck.errorReason || 'Invalid or inactive Referral Number.',
+          code: 'INVALID_REFERRAL',
+        },
+        sponsorCheck.httpStatus || 400
+      );
+    }
+
+    const sponsorDigits = digitsOnly(sponsorCheck.sponsor.mobile).slice(-10);
+    if (sponsorDigits && sponsorDigits === last10) {
+      return jsonResponse(
+        {
+          error: 'Self-referral is not allowed.',
+          code: 'SELF_REFERRAL_BLOCKED',
+        },
+        400
+      );
+    }
+
+    const passwordHash = await bcrypt.hash(plainPassword);
+    let insertedUser: Record<string, unknown> | null = null;
+    let lastInsertErr: { message?: string; code?: string } | null = null;
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const ownReferralCode = await allocateUniqueReferralCode(serviceClient);
+      const { data, error: insertErr } = await serviceClient
+        .from('fundora_users')
+        .insert([
+          {
+            mobile: last10,
+            full_name: cleanName,
+            password_hash: passwordHash,
+            role: 'user',
+            wallet_balance: 0,
+            total_earning: 0,
+            is_active: true,
+            is_blocked: false,
+            is_deactivated: false,
+            account_status: 'active',
+            referral_code: ownReferralCode,
+            referred_by: sponsorCheck.sponsor.canonical_code,
+            referred_by_user_id: sponsorCheck.sponsor.id,
+            is_root_user: false,
+            is_legacy_user: false,
+            referral_status: 'active',
+          },
+        ])
+        .select(
+          'id, mobile, full_name, is_active, is_blocked, is_deactivated, auth_user_id, role, referral_code, referred_by, is_root_user, referral_status'
+        )
+        .single();
+
+      if (!insertErr && data) {
+        insertedUser = data as Record<string, unknown>;
+        lastInsertErr = null;
+        break;
+      }
+
+      lastInsertErr = insertErr;
+      if (insertErr?.code === '23505' && /referral_code/i.test(insertErr.message || '')) {
+        continue;
+      }
+      break;
+    }
+
+    if (!insertedUser) {
+      const msg = lastInsertErr?.message || 'Unable to create profile.';
+      const status = lastInsertErr?.code === '23505' || /duplicate/i.test(msg) ? 409 : 400;
+      return jsonResponse(
+        { error: `Account registration failed: ${msg}` },
+        status
+      );
+    }
+
+    // Record referral ledger relationship cleanly
+    await serviceClient.from('referrals').upsert(
+      [
+        {
+          referrer_id: `FV-${sponsorCheck.sponsor.id}`,
+          referrer_name: sponsorCheck.sponsor.full_name,
+          referrer_phone: sponsorCheck.sponsor.mobile,
+          referred_user_id: `FV-${insertedUser.id}`,
+          referred_user_name: cleanName,
+          referred_user_phone: last10,
+          reward_amount: 0,
+          status: 'pending',
+        },
+      ],
+      { onConflict: 'referred_user_id', ignoreDuplicates: true }
+    );
+
     matchedUser = insertedUser;
+    signupCreatedNewRow = true;
   } else {
     if (!matchedUser) {
       return jsonResponse({ error: 'Invalid mobile number or password.' }, 401);
@@ -225,11 +472,23 @@ Deno.serve(async (req: Request) => {
   // fundora_users.password_hash is NEVER overwritten or touched.
   const bridgeSecretBytes = new Uint8Array(24);
   crypto.getRandomValues(bridgeSecretBytes);
-  const transientAuthPassword = Array.from(bridgeSecretBytes, b =>
+  const transientAuthPassword = Array.from(bridgeSecretBytes, (b) =>
     b.toString(16).padStart(2, '0')
   ).join('');
 
-  let authUserId: string | null = matchedUser.auth_user_id ? String(matchedUser.auth_user_id) : null;
+  let authUserId: string | null = matchedUser.auth_user_id
+    ? String(matchedUser.auth_user_id)
+    : null;
+
+  const rollbackNewSignupIfNeeded = async () => {
+    if (signupCreatedNewRow && matchedUser?.id) {
+      await serviceClient
+        .from('referrals')
+        .delete()
+        .eq('referred_user_id', `FV-${matchedUser.id}`);
+      await serviceClient.from('fundora_users').delete().eq('id', matchedUser.id);
+    }
+  };
 
   if (authUserId) {
     const { data: authById, error: getErr } = await serviceClient.auth.admin.getUserById(authUserId);
@@ -264,6 +523,7 @@ Deno.serve(async (req: Request) => {
         app_metadata: { role: 'user', fundora_user_id: matchedUser.id },
       });
       if (createErr || !created?.user?.id) {
+        await rollbackNewSignupIfNeeded();
         return jsonResponse(
           { error: `Failed initializing Auth identity: ${createErr?.message || 'Unknown error'}` },
           500
@@ -304,6 +564,7 @@ Deno.serve(async (req: Request) => {
   });
 
   if (signInErr || !sessionData?.session) {
+    await rollbackNewSignupIfNeeded();
     return jsonResponse(
       { error: `Session issuance failed: ${signInErr?.message || 'No session returned'}` },
       500
@@ -319,6 +580,10 @@ Deno.serve(async (req: Request) => {
       full_name: matchedUser.full_name,
       auth_user_id: authUserId,
       role: matchedUser.role || 'user',
+      referral_code: matchedUser.referral_code || null,
+      referred_by: matchedUser.referred_by || null,
+      is_root_user: Boolean(matchedUser.is_root_user),
+      referral_status: matchedUser.referral_status || 'active',
     },
   });
 });

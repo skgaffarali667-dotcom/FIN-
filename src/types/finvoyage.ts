@@ -184,6 +184,10 @@ export interface UserProfile {
   admin_notes?: string;
   referral_code?: string;
   referred_by?: string;
+  referred_by_user_id?: string | null;
+  is_root_user?: boolean;
+  is_legacy_user?: boolean;
+  referral_status?: 'active' | 'disabled';
   auth_user_id?: string | null;
   role?: string;
   created_at: string;
@@ -196,6 +200,26 @@ export interface UserProfile {
   referral_code_available?: boolean;
   auth_user_id_available?: boolean;
   presence_available?: boolean;
+}
+
+export interface ReferralTreeNode {
+  user: UserProfile;
+  depth: number;
+  sponsor: UserProfile | null;
+  directCount: number;
+  indirectCount: number;
+  children: ReferralTreeNode[];
+}
+
+export interface ReferralHierarchyMetrics {
+  totalUsers: number;
+  rootUsers: number;
+  legacyUsers: number;
+  referredUsers: number;
+  directReferrals: number;
+  indirectReferrals: number;
+  activeUsers: number;
+  inactiveUsers: number;
 }
 
 export interface SeatBooking {

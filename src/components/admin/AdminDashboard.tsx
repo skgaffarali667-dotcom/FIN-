@@ -679,7 +679,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {activeTab === 'campaigns' && isTabPermitted('campaigns') && <CampaignsSection />}
 
             {activeTab === 'referrals' && isTabPermitted('referrals') && (
-              <ReferralManagementSection users={users} />
+              <ReferralManagementSection
+                users={users}
+                isSuperAdmin={isSuperAdmin}
+                usersDiagnostic={usersDiagnostic}
+                onRefresh={loadAllOperationalData}
+              />
             )}
 
             {activeTab === 'notifications' && isTabPermitted('notifications') && (

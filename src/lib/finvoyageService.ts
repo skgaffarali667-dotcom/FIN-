@@ -229,7 +229,12 @@ const SAFE_FALLBACK_COLUMNS: Record<string, string[]> = {
     'id',
     'mobile',
     'full_name',
+    'referral_code',
     'referred_by',
+    'referred_by_user_id',
+    'is_root_user',
+    'is_legacy_user',
+    'referral_status',
     'is_active',
     'total_earning',
     'role',
@@ -1295,6 +1300,16 @@ function mapRawUserRow(row: any): {
       admin_notes: row.admin_notes || '',
       referral_code: row.referral_code || undefined,
       referred_by: row.referred_by || undefined,
+      referred_by_user_id:
+        row.referred_by_user_id !== undefined && row.referred_by_user_id !== null
+          ? String(row.referred_by_user_id)
+          : null,
+      is_root_user: Boolean(row.is_root_user),
+      is_legacy_user: Boolean(row.is_legacy_user),
+      referral_status:
+        String(row.referral_status || 'active').toLowerCase() === 'disabled'
+          ? 'disabled'
+          : 'active',
       auth_user_id: row.auth_user_id ? String(row.auth_user_id) : null,
       role,
       created_at: String(createdAt),
@@ -3746,6 +3761,155 @@ export async function updateReferralStatus(
     details: `Marked referral ${referralId} status as ${newStatus} (status tracking only — wallet_balance unchanged)`,
     afterData: filtered,
   });
+}
+
+async function extractEdgeFunctionErrorMessage(error: unknown, data: any, fallback: string): Promise<string> {
+  let serverMsg = '';
+  try {
+    const errCtx = (error as any)?.context;
+    if (errCtx && typeof errCtx.json === 'function') {
+      const parsed = await errCtx.json();
+      serverMsg = parsed?.error || '';
+    }
+  } catch {
+    // ignore context parsing failure
+  }
+  const rawMsg = serverMsg || data?.error || (error as any)?.message || '';
+  const notDeployed =
+    /404|not found|failed to send a request|relay|edge function/i.test(rawMsg) && !serverMsg;
+  if (notDeployed) {
+    return 'Edge Function "create-root-user" is not deployed or unreachable. Deploy supabase/functions/create-root-user first.';
+  }
+  return rawMsg || fallback;
+}
+
+export async function createRootUserAccount(params: {
+  fullName: string;
+  mobile: string;
+  initialPassword?: string;
+  referralStatus?: 'active' | 'disabled';
+}): Promise<{
+  user: UserProfile;
+  referralCode: string;
+  generatedTemporaryPassword?: string;
+}> {
+  requireSuperAdmin();
+  assertOnline('Creating Root User');
+
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client is not connected.');
+
+  const cleanName = params.fullName.trim();
+  const digits = params.mobile.replace(/\D/g, '');
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+
+  if (cleanName.length < 2) {
+    throw new Error('Full name (at least 2 characters) is required.');
+  }
+  if (!/^\d{10}$/.test(last10)) {
+    throw new Error('Valid 10-digit mobile number is required.');
+  }
+  if (params.initialPassword && params.initialPassword.trim().length < 6) {
+    throw new Error('Initial password must be at least 6 characters.');
+  }
+
+  const { data, error } = await supabase.functions.invoke('create-root-user', {
+    body: {
+      action: 'create_root_user',
+      full_name: cleanName,
+      mobile: last10,
+      initial_password: params.initialPassword?.trim() || undefined,
+      referral_status: params.referralStatus || 'active',
+    },
+  });
+
+  if (error || !data?.user) {
+    const msg = await extractEdgeFunctionErrorMessage(error, data, 'Failed to create Root User.');
+    await logAdminActivity({
+      action: 'create_root_user',
+      module: 'referrals',
+      targetId: last10,
+      details: `Failed creating Root User ${cleanName} (${last10})`,
+      result: 'error',
+      errorMessage: msg,
+    });
+    throw new Error(msg);
+  }
+
+  const mapped = mapRawUserRow(data.user).profile;
+  const referralCode = String(data.referral_code || mapped.referral_code || '');
+
+  return {
+    user: mapped,
+    referralCode,
+    generatedTemporaryPassword:
+      typeof data.generated_temporary_password === 'string'
+        ? data.generated_temporary_password
+        : undefined,
+  };
+}
+
+export async function assignUserSponsorAudited(params: {
+  targetUserId: string;
+  sponsorReferralCode: string;
+  reason?: string;
+}): Promise<void> {
+  requireSuperAdmin();
+  assertOnline('Updating user referral sponsor');
+
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client is not connected.');
+
+  const cleanCode = params.sponsorReferralCode.trim().toUpperCase();
+  if (!cleanCode) {
+    throw new Error('Sponsor Referral Number is required.');
+  }
+
+  const { data, error } = await supabase.functions.invoke('create-root-user', {
+    body: {
+      action: 'assign_sponsor',
+      target_user_id: params.targetUserId,
+      sponsor_referral_code: cleanCode,
+      reason: params.reason?.trim() || 'Sponsor assignment via Admin Dashboard',
+    },
+  });
+
+  if (error || !data?.updated) {
+    const msg = await extractEdgeFunctionErrorMessage(
+      error,
+      data,
+      'Failed updating user sponsor relationship.'
+    );
+    throw new Error(msg);
+  }
+}
+
+export async function toggleUserReferralStatus(
+  targetUserId: string,
+  nextStatus: 'active' | 'disabled'
+): Promise<void> {
+  requireSuperAdmin();
+  assertOnline('Updating referral number status');
+
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client is not connected.');
+
+  const { data, error } = await supabase.functions.invoke('create-root-user', {
+    body: {
+      action: 'toggle_referral_status',
+      target_user_id: targetUserId,
+      referral_status: nextStatus,
+    },
+  });
+
+  if (error || !data?.updated) {
+    const msg = await extractEdgeFunctionErrorMessage(
+      error,
+      data,
+      'Failed updating Referral Number status.'
+    );
+    throw new Error(msg);
+  }
 }
 
 export async function fetchNotifications(): Promise<{

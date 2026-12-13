@@ -1,7 +1,9 @@
 import {
   AppNotification,
   AppSettings,
+  ReferralHierarchyMetrics,
   ReferralRecord,
+  ReferralTreeNode,
   SupportTicketReply,
   UserProfile,
 } from '../types/finvoyage';
@@ -253,4 +255,294 @@ export function countUserReferralsFromRecords(
     }
     return false;
   }).length;
+}
+
+export function normalizeUserIdKey(rawId?: string | number | null): string {
+  const s = String(rawId ?? '').trim().toUpperCase();
+  if (!s) return '';
+  return s.replace(/^FV-/, '');
+}
+
+export function isUserAccountActive(user: Pick<UserProfile, 'is_blocked' | 'is_deactivated' | 'account_status'>): boolean {
+  if (user.is_blocked || user.is_deactivated) return false;
+  if (user.account_status === 'suspended' || user.account_status === 'deactivated') return false;
+  return true;
+}
+
+export function resolveSponsorForUser(
+  member: UserProfile,
+  users: UserProfile[],
+  lookupMaps?: {
+    byId: Map<string, UserProfile>;
+    byCode: Map<string, UserProfile>;
+  }
+): UserProfile | null {
+  if (member.is_root_user) return null;
+
+  const byId =
+    lookupMaps?.byId ||
+    new Map(users.map(u => [normalizeUserIdKey(u.id), u]));
+  const byCode =
+    lookupMaps?.byCode ||
+    new Map(
+      users
+        .filter(u => Boolean(u.referral_code?.trim()))
+        .map(u => [u.referral_code!.trim().toUpperCase(), u])
+    );
+
+  const memberKey = normalizeUserIdKey(member.id);
+
+  if (member.referred_by_user_id) {
+    const sponsorKey = normalizeUserIdKey(member.referred_by_user_id);
+    if (sponsorKey && sponsorKey !== memberKey) {
+      const directById = byId.get(sponsorKey);
+      if (directById) return directById;
+    }
+  }
+
+  const refRaw = String(member.referred_by || '').trim().toUpperCase();
+  if (!refRaw) return null;
+
+  const byRefCode = byCode.get(refRaw);
+  if (byRefCode && normalizeUserIdKey(byRefCode.id) !== memberKey) {
+    return byRefCode;
+  }
+
+  if (/^(FV-)?\d+$/.test(refRaw)) {
+    const stripped = normalizeUserIdKey(refRaw);
+    if (stripped && stripped !== memberKey) {
+      const byNumeric = byId.get(stripped);
+      if (byNumeric) return byNumeric;
+    }
+  }
+
+  return null;
+}
+
+export function wouldUserSponsorCreateCycle(
+  targetUserId: string,
+  candidateSponsorId: string,
+  users: UserProfile[]
+): boolean {
+  const targetKey = normalizeUserIdKey(targetUserId);
+  let cursorKey = normalizeUserIdKey(candidateSponsorId);
+  if (!cursorKey) return false;
+  if (targetKey && cursorKey === targetKey) return true;
+
+  const byId = new Map(users.map(u => [normalizeUserIdKey(u.id), u]));
+  const byCode = new Map(
+    users
+      .filter(u => Boolean(u.referral_code?.trim()))
+      .map(u => [u.referral_code!.trim().toUpperCase(), u])
+  );
+
+  const visited = new Set<string>();
+  let hops = 0;
+
+  while (cursorKey && hops < 200) {
+    hops += 1;
+    if (cursorKey === targetKey) return true;
+    if (visited.has(cursorKey)) return true;
+    visited.add(cursorKey);
+
+    const currentUser = byId.get(cursorKey);
+    if (!currentUser) break;
+
+    const nextSponsor = resolveSponsorForUser(currentUser, users, { byId, byCode });
+    cursorKey = nextSponsor ? normalizeUserIdKey(nextSponsor.id) : '';
+  }
+
+  return false;
+}
+
+export interface ReferralHierarchyGraph {
+  rootTreeNodes: ReferralTreeNode[];
+  legacyStandaloneUsers: UserProfile[];
+  directChildrenByUserId: Map<string, UserProfile[]>;
+  directCountByUserId: Map<string, number>;
+  indirectCountByUserId: Map<string, number>;
+  sponsorByUserId: Map<string, UserProfile | null>;
+  metrics: ReferralHierarchyMetrics;
+}
+
+export function buildReferralHierarchy(users: UserProfile[]): ReferralHierarchyGraph {
+  const byId = new Map<string, UserProfile>();
+  const byCode = new Map<string, UserProfile>();
+
+  for (const user of users) {
+    const key = normalizeUserIdKey(user.id);
+    if (key) byId.set(key, user);
+    const code = user.referral_code?.trim().toUpperCase();
+    if (code) byCode.set(code, user);
+  }
+
+  const sponsorByUserId = new Map<string, UserProfile | null>();
+  const directChildrenByUserId = new Map<string, UserProfile[]>();
+
+  for (const user of users) {
+    const key = normalizeUserIdKey(user.id);
+    if (!directChildrenByUserId.has(key)) {
+      directChildrenByUserId.set(key, []);
+    }
+  }
+
+  for (const user of users) {
+    const userKey = normalizeUserIdKey(user.id);
+    const sponsor = resolveSponsorForUser(user, users, { byId, byCode });
+    if (sponsor) {
+      const sponsorKey = normalizeUserIdKey(sponsor.id);
+      if (sponsorKey && sponsorKey !== userKey && !wouldUserSponsorCreateCycle(userKey, sponsorKey, users)) {
+        sponsorByUserId.set(userKey, sponsor);
+        const list = directChildrenByUserId.get(sponsorKey) || [];
+        list.push(user);
+        directChildrenByUserId.set(sponsorKey, list);
+        continue;
+      }
+    }
+    sponsorByUserId.set(userKey, null);
+  }
+
+  // Sort direct children chronologically (newest or smallest ID deterministic order)
+  for (const [key, list] of directChildrenByUserId.entries()) {
+    list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    directChildrenByUserId.set(key, list);
+  }
+
+  const directCountByUserId = new Map<string, number>();
+  const indirectCountByUserId = new Map<string, number>();
+
+  for (const user of users) {
+    const userKey = normalizeUserIdKey(user.id);
+    const directs = directChildrenByUserId.get(userKey) || [];
+    directCountByUserId.set(userKey, directs.length);
+
+    // Cycle-safe BFS for indirect descendants (depth >= 2)
+    const visited = new Set<string>([userKey]);
+    const queue: Array<{ key: string; depth: number }> = [];
+    for (const child of directs) {
+      const childKey = normalizeUserIdKey(child.id);
+      if (childKey && !visited.has(childKey)) {
+        visited.add(childKey);
+        queue.push({ key: childKey, depth: 1 });
+      }
+    }
+
+    let indirect = 0;
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= 2) {
+        indirect += 1;
+      }
+      const grandChildren = directChildrenByUserId.get(current.key) || [];
+      for (const gc of grandChildren) {
+        const gcKey = normalizeUserIdKey(gc.id);
+        if (gcKey && !visited.has(gcKey)) {
+          visited.add(gcKey);
+          queue.push({ key: gcKey, depth: current.depth + 1 });
+        }
+      }
+    }
+    indirectCountByUserId.set(userKey, indirect);
+  }
+
+  const buildSubtree = (user: UserProfile, depth: number, ancestorPath: Set<string>): ReferralTreeNode => {
+    const key = normalizeUserIdKey(user.id);
+    const nextPath = new Set(ancestorPath);
+    nextPath.add(key);
+
+    const childrenRaw = directChildrenByUserId.get(key) || [];
+    const childNodes: ReferralTreeNode[] = [];
+    for (const child of childrenRaw) {
+      const childKey = normalizeUserIdKey(child.id);
+      if (childKey && !nextPath.has(childKey) && depth < 50) {
+        childNodes.push(buildSubtree(child, depth + 1, nextPath));
+      }
+    }
+
+    return {
+      user,
+      depth,
+      sponsor: sponsorByUserId.get(key) || null,
+      directCount: directCountByUserId.get(key) || 0,
+      indirectCount: indirectCountByUserId.get(key) || 0,
+      children: childNodes,
+    };
+  };
+
+  const rootTreeUsers: UserProfile[] = [];
+  const legacyStandaloneUsers: UserProfile[] = [];
+
+  for (const user of users) {
+    const key = normalizeUserIdKey(user.id);
+    const sponsor = sponsorByUserId.get(key);
+    const directCount = directCountByUserId.get(key) || 0;
+
+    if (!sponsor) {
+      if (user.is_root_user || directCount > 0) {
+        rootTreeUsers.push(user);
+      } else {
+        legacyStandaloneUsers.push(user);
+      }
+    }
+  }
+
+  rootTreeUsers.sort((a, b) => {
+    if (Boolean(a.is_root_user) !== Boolean(b.is_root_user)) {
+      return a.is_root_user ? -1 : 1;
+    }
+    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+  });
+
+  const rootTreeNodes = rootTreeUsers.map(u => buildSubtree(u, 0, new Set()));
+
+  let rootUsersCount = 0;
+  let legacyUsersCount = 0;
+  let referredUsersCount = 0;
+  let directEdgesCount = 0;
+  let indirectConnectionsCount = 0;
+  let activeUsersCount = 0;
+  let inactiveUsersCount = 0;
+
+  for (const user of users) {
+    const key = normalizeUserIdKey(user.id);
+    const sponsor = sponsorByUserId.get(key);
+    if (user.is_root_user) {
+      rootUsersCount += 1;
+    } else if (sponsor) {
+      referredUsersCount += 1;
+      directEdgesCount += 1;
+      // If sponsor also has a sponsor, this user represents an indirect connection above sponsor
+      const grandSponsor = sponsorByUserId.get(normalizeUserIdKey(sponsor.id));
+      if (grandSponsor) {
+        indirectConnectionsCount += 1;
+      }
+    } else {
+      legacyUsersCount += 1;
+    }
+
+    if (isUserAccountActive(user)) {
+      activeUsersCount += 1;
+    } else {
+      inactiveUsersCount += 1;
+    }
+  }
+
+  return {
+    rootTreeNodes,
+    legacyStandaloneUsers,
+    directChildrenByUserId,
+    directCountByUserId,
+    indirectCountByUserId,
+    sponsorByUserId,
+    metrics: {
+      totalUsers: users.length,
+      rootUsers: rootUsersCount,
+      legacyUsers: legacyUsersCount,
+      referredUsers: referredUsersCount,
+      directReferrals: directEdgesCount,
+      indirectReferrals: indirectConnectionsCount,
+      activeUsers: activeUsersCount,
+      inactiveUsers: inactiveUsersCount,
+    },
+  };
 }

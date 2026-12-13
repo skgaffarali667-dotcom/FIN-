@@ -1162,6 +1162,11 @@ BEGIN
      OR (v_new -> 'role') IS DISTINCT FROM (v_old -> 'role')
      OR (v_new -> 'password_hash') IS DISTINCT FROM (v_old -> 'password_hash')
      OR (v_new -> 'referred_by') IS DISTINCT FROM (v_old -> 'referred_by')
+     OR (v_new -> 'referred_by_user_id') IS DISTINCT FROM (v_old -> 'referred_by_user_id')
+     OR (v_new -> 'referral_code') IS DISTINCT FROM (v_old -> 'referral_code')
+     OR (v_new -> 'is_root_user') IS DISTINCT FROM (v_old -> 'is_root_user')
+     OR (v_new -> 'is_legacy_user') IS DISTINCT FROM (v_old -> 'is_legacy_user')
+     OR (v_new -> 'referral_status') IS DISTINCT FROM (v_old -> 'referral_status')
      OR (v_new -> 'admin_notes') IS DISTINCT FROM (v_old -> 'admin_notes') THEN
     RAISE EXCEPTION 'Unauthorized modification of protected user wallet, earning, referral, or status columns.';
   END IF;
@@ -1187,6 +1192,10 @@ BEGIN
     ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS admin_notes text DEFAULT '';
     ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS referral_code text;
     ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS referred_by text;
+    ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS referred_by_user_id bigint;
+    ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS is_root_user boolean NOT NULL DEFAULT false;
+    ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS is_legacy_user boolean NOT NULL DEFAULT false;
+    ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS referral_status text NOT NULL DEFAULT 'active';
     ALTER TABLE public.fundora_users ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now();
 
     IF NOT EXISTS (
@@ -1242,6 +1251,30 @@ BEGIN
       WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'referred_by'
     ) THEN
       REVOKE UPDATE (referred_by) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'referral_code'
+    ) THEN
+      REVOKE UPDATE (referral_code) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'referred_by_user_id'
+    ) THEN
+      REVOKE UPDATE (referred_by_user_id) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'is_root_user'
+    ) THEN
+      REVOKE UPDATE (is_root_user) ON public.fundora_users FROM anon, authenticated;
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'fundora_users' AND column_name = 'referral_status'
+    ) THEN
+      REVOKE UPDATE (referral_status) ON public.fundora_users FROM anon, authenticated;
     END IF;
     IF EXISTS (
       SELECT 1 FROM information_schema.columns
