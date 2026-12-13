@@ -9,6 +9,7 @@ import { AndroidInstallGuide } from './components/AndroidInstallGuide';
 import { VersionHistory } from './components/VersionHistory';
 import { Sha256Verifier } from './components/Sha256Verifier';
 import { Footer } from './components/Footer';
+import { UserReferralDashboardModal } from './components/UserReferralDashboardModal';
 import { AdminAuthView, PendingMfaSessionState } from './components/admin/AdminAuthView';
 import { AdminDashboard } from './components/admin/AdminDashboard';
 import {
@@ -58,6 +59,7 @@ export default function App() {
   const [releasesError, setReleasesError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isOnline, setIsOnline] = useState<boolean>(isNetworkOnline());
+  const [showMemberPortal, setShowMemberPortal] = useState(false);
 
   const clearPasswordRecoveryState = () => {
     clearPasswordRecoveryObserved();
@@ -120,6 +122,8 @@ export default function App() {
     const handleHash = () => {
       if (window.location.hash === '#admin') {
         setIsAdminView(true);
+      } else if (window.location.hash === '#member-portal' && !isPasswordRecoveryRef.current) {
+        setShowMemberPortal(true);
       }
     };
     handleHash();
@@ -381,6 +385,7 @@ export default function App() {
           setIsAdminView(true);
           window.location.hash = 'admin';
         }}
+        onOpenMemberPortal={() => setShowMemberPortal(true)}
       />
 
       <main className="flex-1">
@@ -416,6 +421,16 @@ export default function App() {
         onToggleAdmin={() => {
           setIsAdminView(true);
           window.location.hash = 'admin';
+        }}
+      />
+
+      <UserReferralDashboardModal
+        isOpen={showMemberPortal}
+        onClose={() => {
+          setShowMemberPortal(false);
+          if (typeof window !== 'undefined' && window.location.hash === '#member-portal') {
+            window.history.replaceState(null, '', window.location.pathname);
+          }
         }}
       />
     </div>

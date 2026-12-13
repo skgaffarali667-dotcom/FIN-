@@ -26,6 +26,7 @@ import {
   Radio,
   Lock,
   Smartphone,
+  IndianRupee,
 } from 'lucide-react';
 import { AppRelease } from '../../types/release';
 import {
@@ -96,6 +97,7 @@ type AdminTab =
   | 'qr_upi'
   | 'campaigns'
   | 'referrals'
+  | 'referral_commissions'
   | 'notifications'
   | 'helpdesk'
   | 'reports'
@@ -178,6 +180,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           'notifications',
           'support_tickets',
           'referrals',
+          'referral_commissions',
+          'referral_commission_settings',
           'campaigns',
           'wallet_transactions',
           'payment_settings',
@@ -411,6 +415,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       items: [
         { id: 'campaigns', label: 'Campaigns', icon: Megaphone, requiredPermission: 'campaigns' },
         { id: 'referrals', label: 'Referrals', icon: Share2, requiredPermission: 'referrals' },
+        { id: 'referral_commissions', label: 'Referral Commissions', icon: IndianRupee, requiredPermission: 'referrals' },
         { id: 'notifications', label: 'Push Notifications', icon: Bell, requiredPermission: 'notifications' },
         { id: 'helpdesk', label: 'Help Desk', icon: Headphones, requiredPermission: 'support' },
         { id: 'reports', label: 'Reports & Export', icon: BarChart3, requiredPermission: 'reports' },
@@ -683,6 +688,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 users={users}
                 isSuperAdmin={isSuperAdmin}
                 usersDiagnostic={usersDiagnostic}
+                initialSubTab="directory"
+                onRefresh={loadAllOperationalData}
+              />
+            )}
+
+            {activeTab === 'referral_commissions' && isTabPermitted('referral_commissions') && (
+              <ReferralManagementSection
+                users={users}
+                isSuperAdmin={isSuperAdmin}
+                usersDiagnostic={usersDiagnostic}
+                initialSubTab="commissions"
                 onRefresh={loadAllOperationalData}
               />
             )}

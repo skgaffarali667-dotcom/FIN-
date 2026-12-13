@@ -1,5 +1,5 @@
 import React from 'react';
-import { Download, ShieldCheck, ArrowUpRight, MessageCircle } from 'lucide-react';
+import { Download, ShieldCheck, ArrowUpRight, MessageCircle, Gift } from 'lucide-react';
 import { AppRelease } from '../types/release';
 import { OFFICIAL_WEBSITE_HOST, WHATSAPP_SUPPORT_URL } from '../lib/finvoyageDomainHelpers';
 import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
@@ -9,6 +9,7 @@ interface NavbarProps {
   onDownloadClick: () => void;
   isAdminView: boolean;
   onToggleAdmin: () => void;
+  onOpenMemberPortal?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -16,6 +17,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onDownloadClick,
   isAdminView,
   onToggleAdmin,
+  onOpenMemberPortal,
 }) => {
   return (
     <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200">
@@ -76,6 +78,16 @@ export const Navbar: React.FC<NavbarProps> = ({
               <MessageCircle className="w-4 h-4" />
               <span>Help &amp; Support</span>
             </a>
+            {onOpenMemberPortal && (
+              <button
+                type="button"
+                onClick={onOpenMemberPortal}
+                className="inline-flex items-center gap-1.5 text-blue-700 hover:text-blue-800 font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Gift className="w-4 h-4" />
+                <span>Referral Portal</span>
+              </button>
+            )}
           </nav>
         ) : (
           <div className="hidden md:flex items-center gap-2 text-sm text-slate-500">
@@ -98,6 +110,17 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <MessageCircle className="w-3.5 h-3.5" />
                 <span>Support</span>
               </a>
+              {onOpenMemberPortal && (
+                <button
+                  type="button"
+                  onClick={onOpenMemberPortal}
+                  className="md:hidden inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Open Member Referral Dashboard"
+                >
+                  <Gift className="w-3.5 h-3.5" />
+                  <span>Referrals</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onToggleAdmin}

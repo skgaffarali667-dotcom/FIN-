@@ -28,6 +28,8 @@ import {
 } from 'lucide-react';
 import {
   FeatureQueryResult,
+  ReferralCommissionRecord,
+  ReferralCommissionSummary,
   ReferralRecord,
   ReferralTreeNode,
   UserProfile,
@@ -35,13 +37,17 @@ import {
 import {
   assignUserSponsorAudited,
   createRootUserAccount,
+  fetchReferralCommissionOverview,
+  fetchReferralCommissionsWithDiagnostics,
   fetchReferralsWithDiagnostics,
+  saveReferralCommissionSettings,
   toggleUserDeactivation,
   toggleUserReferralStatus,
   updateReferralStatus,
 } from '../../../lib/finvoyageService';
 import {
   buildReferralHierarchy,
+  DEFAULT_REFERRAL_COMMISSION_SETTINGS,
   isUserAccountActive,
   normalizeUserIdKey,
 } from '../../../lib/finvoyageDomainHelpers';
@@ -50,11 +56,13 @@ interface ReferralManagementSectionProps {
   users?: UserProfile[];
   isSuperAdmin?: boolean;
   usersDiagnostic?: FeatureQueryResult<UserProfile[]> | null;
+  initialSubTab?: 'commissions' | 'directory' | 'tree' | 'rewards';
   onRefresh?: () => void;
 }
 
 type DirectoryFilter = 'all' | 'root' | 'referred' | 'legacy' | 'active' | 'inactive';
-type SubTab = 'directory' | 'tree' | 'rewards';
+type SubTab = 'commissions' | 'directory' | 'tree' | 'rewards';
+const COMMISSION_PAGE_SIZE = 10;
 
 function generateRandomClientPassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#';
@@ -85,12 +93,40 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
   users = [],
   isSuperAdmin = false,
   usersDiagnostic,
+  initialSubTab = 'directory',
   onRefresh,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<SubTab>('directory');
+  const [activeSubTab, setActiveSubTab] = useState<SubTab>(initialSubTab);
   const [referralsResult, setReferralsResult] =
     useState<FeatureQueryResult<ReferralRecord[]> | null>(null);
   const [isLoadingReferrals, setIsLoadingReferrals] = useState(true);
+
+  // Referral Commission Settings & History State
+  const [commissionSummary, setCommissionSummary] = useState<ReferralCommissionSummary>({
+    is_enabled: DEFAULT_REFERRAL_COMMISSION_SETTINGS.is_enabled,
+    commission_amount: DEFAULT_REFERRAL_COMMISSION_SETTINGS.commission_amount,
+    updated_by: null,
+    updated_at: null,
+    total_commission_paid: 0,
+    total_successful_rewards: 0,
+    pending_referred_users: 0,
+    pending_deposit_reviews: 0,
+    total_pending_rewards: 0,
+  });
+  const [commissionSettingsLiveDb, setCommissionSettingsLiveDb] = useState<boolean>(true);
+  const [commissionOverviewError, setCommissionOverviewError] = useState<string | null>(null);
+  const [draftCommissionEnabled, setDraftCommissionEnabled] = useState<boolean>(true);
+  const [draftCommissionAmount, setDraftCommissionAmount] = useState<string>('100');
+  const [isSavingCommissionSettings, setIsSavingCommissionSettings] = useState(false);
+
+  const [commissionHistoryResult, setCommissionHistoryResult] =
+    useState<FeatureQueryResult<ReferralCommissionRecord[]> | null>(null);
+  const [isLoadingCommissionHistory, setIsLoadingCommissionHistory] = useState(true);
+  const [commissionSearch, setCommissionSearch] = useState('');
+  const [commissionStatusFilter, setCommissionStatusFilter] = useState<
+    'all' | 'credited' | 'reversed'
+  >('all');
+  const [commissionPage, setCommissionPage] = useState(1);
 
   // Filters & search
   const [directoryFilter, setDirectoryFilter] = useState<DirectoryFilter>('all');
@@ -140,6 +176,25 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
   const [isUpdatingSelectedUser, setIsUpdatingSelectedUser] = useState(false);
   const [selectedUserError, setSelectedUserError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setActiveSubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  const loadCommissionData = async () => {
+    setIsLoadingCommissionHistory(true);
+    const [overviewRes, historyRes] = await Promise.all([
+      fetchReferralCommissionOverview(),
+      fetchReferralCommissionsWithDiagnostics(),
+    ]);
+    setCommissionSummary(overviewRes.summary);
+    setCommissionSettingsLiveDb(overviewRes.isLiveDb);
+    setCommissionOverviewError(overviewRes.error || null);
+    setDraftCommissionEnabled(overviewRes.summary.is_enabled);
+    setDraftCommissionAmount(String(overviewRes.summary.commission_amount));
+    setCommissionHistoryResult(historyRes);
+    setIsLoadingCommissionHistory(false);
+  };
+
   const loadReferrals = async () => {
     setIsLoadingReferrals(true);
     const res = await fetchReferralsWithDiagnostics();
@@ -149,16 +204,24 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
 
   const handleRefreshAll = async () => {
     setActionError(null);
-    await loadReferrals();
+    await Promise.all([loadReferrals(), loadCommissionData()]);
     onRefresh?.();
   };
 
   useEffect(() => {
     loadReferrals();
+    loadCommissionData();
     const handleRealtime = (event: Event) => {
       const table = (event as CustomEvent<{ table?: string }>).detail?.table;
-      if (table === 'referrals' || table === 'fundora_users') {
+      if (
+        table === 'referrals' ||
+        table === 'fundora_users' ||
+        table === 'payment_requests' ||
+        table === 'referral_commissions' ||
+        table === 'referral_commission_settings'
+      ) {
         loadReferrals();
+        loadCommissionData();
       }
     };
     window.addEventListener('finvoyage:realtime', handleRealtime);
@@ -193,6 +256,64 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
   };
 
   const referrals = referralsResult?.data || [];
+  const commissionRecords = commissionHistoryResult?.data || [];
+
+  const filteredCommissionHistory = useMemo(() => {
+    const q = commissionSearch.trim().toLowerCase();
+    return commissionRecords.filter((rec) => {
+      if (commissionStatusFilter !== 'all' && rec.commission_status !== commissionStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        rec.referrer_name.toLowerCase().includes(q) ||
+        rec.referrer_referral_id.toLowerCase().includes(q) ||
+        rec.referred_user_name.toLowerCase().includes(q) ||
+        rec.referred_user_code.toLowerCase().includes(q) ||
+        rec.referred_user_id.toLowerCase().includes(q) ||
+        rec.deposit_id.toLowerCase().includes(q)
+      );
+    });
+  }, [commissionRecords, commissionSearch, commissionStatusFilter]);
+
+  const totalCommissionPages = Math.max(
+    1,
+    Math.ceil(filteredCommissionHistory.length / COMMISSION_PAGE_SIZE)
+  );
+  const safeCommissionPage = Math.min(commissionPage, totalCommissionPages);
+  const paginatedCommissionHistory = useMemo(() => {
+    const start = (safeCommissionPage - 1) * COMMISSION_PAGE_SIZE;
+    return filteredCommissionHistory.slice(start, start + COMMISSION_PAGE_SIZE);
+  }, [filteredCommissionHistory, safeCommissionPage]);
+
+  useEffect(() => {
+    setCommissionPage(1);
+  }, [commissionSearch, commissionStatusFilter]);
+
+  const handleSaveCommissionSettingsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    setActionError(null);
+    setActionSuccess(null);
+    setIsSavingCommissionSettings(true);
+    try {
+      const parsedAmount = Number(draftCommissionAmount);
+      const saved = await saveReferralCommissionSettings({
+        is_enabled: draftCommissionEnabled,
+        commission_amount: parsedAmount,
+      });
+      await loadCommissionData();
+      setActionSuccess(
+        `Referral Commission settings saved (${
+          saved.is_enabled ? 'Enabled' : 'Disabled'
+        } · Fixed ₹${saved.commission_amount.toLocaleString('en-IN')} per qualifying first deposit).`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSavingCommissionSettings(false);
+    }
+  };
 
   const totalRewardsPaid = useMemo(
     () =>
@@ -702,6 +823,19 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
         <button
           type="button"
+          onClick={() => setActiveSubTab('commissions')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap ${
+            activeSubTab === 'commissions'
+              ? 'bg-blue-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <IndianRupee className="w-4 h-4" />
+          <span>Referral Commission Settings ({commissionRecords.length})</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveSubTab('directory')}
           className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap ${
             activeSubTab === 'directory'
@@ -735,10 +869,420 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
               : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <IndianRupee className="w-4 h-4" />
+          <Share2 className="w-4 h-4" />
           <span>Conversion &amp; Bonus Ledger ({referrals.length})</span>
         </button>
       </div>
+
+      {/* ================================================================= */}
+      {/* TAB 0: REFERRAL COMMISSION SETTINGS & FIRST-DEPOSIT LEDGER        */}
+      {/* ================================================================= */}
+      {activeSubTab === 'commissions' && (
+        <div className="space-y-6">
+          {!commissionSettingsLiveDb && commissionOverviewError && (
+            <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-900 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold block">Migration 14 Not Deployed Yet</span>
+                <span>{commissionOverviewError}</span>
+              </div>
+            </div>
+          )}
+
+          {/* Commission Metrics Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
+              <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                Active Commission Rate
+              </span>
+              <div className="text-2xl font-bold text-slate-900 tabular-nums mt-1">
+                ₹{commissionSummary.commission_amount.toLocaleString('en-IN')}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                {commissionSummary.is_enabled
+                  ? 'Active · Credited on 1st approved deposit'
+                  : 'Paused · Commissions currently disabled'}
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
+              <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                Total Commission Paid
+              </span>
+              <div className="text-2xl font-bold text-emerald-600 tabular-nums mt-1">
+                ₹{commissionSummary.total_commission_paid.toLocaleString('en-IN')}
+              </div>
+              <div className="text-xs text-slate-500 mt-1 tabular-nums">
+                Credited atomically to referrer wallets
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
+              <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                Total Pending Referral Rewards
+              </span>
+              <div className="text-2xl font-bold text-amber-600 tabular-nums mt-1">
+                ₹{commissionSummary.total_pending_rewards.toLocaleString('en-IN')}
+              </div>
+              <div className="text-xs text-slate-500 mt-1 tabular-nums">
+                {commissionSummary.pending_referred_users} awaiting first deposit (
+                {commissionSummary.pending_deposit_reviews} in review)
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
+              <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                Total Successful Referral Rewards
+              </span>
+              <div className="text-2xl font-bold text-blue-600 tabular-nums mt-1">
+                {commissionSummary.total_successful_rewards.toLocaleString('en-IN')}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                Unique referred users settled (max 1 per user)
+              </div>
+            </div>
+          </div>
+
+          {/* Referral Commission Settings Editor (Super Admin Only) */}
+          <form
+            onSubmit={handleSaveCommissionSettingsSubmit}
+            className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-5"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Referral Commission Settings</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Configure the fixed INR bonus awarded automatically to a referring user when
+                  their referred user completes their first Admin-approved deposit.
+                </p>
+              </div>
+              <div className="text-xs font-medium text-slate-600 shrink-0">
+                {isSuperAdmin ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 text-blue-700 rounded-lg font-semibold">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Super Admin Editable</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 text-slate-600 rounded-lg font-semibold">
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Read-Only (Super Admin Only)</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5 items-end">
+              <div>
+                <span className="block text-xs font-semibold text-slate-700 mb-2">
+                  Referral Commission Status
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={draftCommissionEnabled}
+                  disabled={!isSuperAdmin || isSavingCommissionSettings}
+                  onClick={() => setDraftCommissionEnabled((prev) => !prev)}
+                  className={`w-full flex items-center justify-between px-4 py-2.5 rounded-xl border text-xs font-semibold transition-colors ${
+                    draftCommissionEnabled
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+                  } ${!isSuperAdmin ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+                >
+                  <span>
+                    {draftCommissionEnabled
+                      ? 'Commission Program Enabled'
+                      : 'Commission Program Disabled'}
+                  </span>
+                  <span
+                    className={`w-10 h-5 rounded-full relative transition-colors ${
+                      draftCommissionEnabled ? 'bg-emerald-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
+                        draftCommissionEnabled ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="fixed-commission-inr"
+                  className="block text-xs font-semibold text-slate-700 mb-2"
+                >
+                  Fixed Commission Amount (INR ₹)
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-500">
+                    ₹
+                  </span>
+                  <input
+                    id="fixed-commission-inr"
+                    type="number"
+                    min={0}
+                    max={1000000}
+                    step="1"
+                    required
+                    disabled={!isSuperAdmin || isSavingCommissionSettings}
+                    value={draftCommissionAmount}
+                    onChange={(e) => setDraftCommissionAmount(e.target.value)}
+                    className="w-full pl-8 pr-4 py-2.5 text-sm font-mono font-bold tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900 disabled:opacity-60"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                {isSuperAdmin ? (
+                  <button
+                    type="submit"
+                    disabled={isSavingCommissionSettings}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60 shadow-xs"
+                  >
+                    {isSavingCommissionSettings ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    <span>
+                      {isSavingCommissionSettings ? 'Saving Settings...' : 'Save Commission Settings'}
+                    </span>
+                  </button>
+                ) : (
+                  <span className="text-xs text-slate-500">
+                    Ask Super Admin to update payout amount or program status.
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {commissionSummary.updated_at && (
+              <div className="text-[11px] text-slate-500 pt-1">
+                Last updated {new Date(commissionSummary.updated_at).toLocaleString()}
+                {commissionSummary.updated_by ? ` by ${commissionSummary.updated_by}` : ''}
+              </div>
+            )}
+          </form>
+
+          {/* Referral Commission History Table */}
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+            <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Referral Commission History
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Permanent audit trail of automatically credited first-deposit referral payouts.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs font-medium">
+                  {(
+                    [
+                      { id: 'all', label: `All (${commissionRecords.length})` },
+                      {
+                        id: 'credited',
+                        label: `Credited (${
+                          commissionRecords.filter((r) => r.commission_status === 'credited').length
+                        })`,
+                      },
+                      {
+                        id: 'reversed',
+                        label: `Reversed (${
+                          commissionRecords.filter((r) => r.commission_status === 'reversed').length
+                        })`,
+                      },
+                    ] as const
+                  ).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => setCommissionStatusFilter(st.id)}
+                      className={`px-2.5 py-1.5 rounded-md cursor-pointer whitespace-nowrap ${
+                        commissionStatusFilter === st.id
+                          ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    placeholder="Search referrer, user, code..."
+                    value={commissionSearch}
+                    onChange={(e) => setCommissionSearch(e.target.value)}
+                    className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {commissionHistoryResult?.status === 'error' && (
+              <div className="p-4 bg-rose-50 border-b border-rose-200 text-xs text-rose-900 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold block">
+                    Commission history unavailable in database
+                  </span>
+                  <span className="font-mono text-[11px] text-rose-700">
+                    {commissionHistoryResult.error}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-slate-500 font-semibold uppercase tracking-wider text-[11px]">
+                    <th className="py-3 px-4">Referrer Name</th>
+                    <th className="py-3 px-4">Referrer Referral ID</th>
+                    <th className="py-3 px-4">Referred User Name</th>
+                    <th className="py-3 px-4">Referred User ID</th>
+                    <th className="py-3 px-4 text-right">1st Approved Deposit</th>
+                    <th className="py-3 px-4 text-right">Commission</th>
+                    <th className="py-3 px-4">Deposit Status</th>
+                    <th className="py-3 px-4">Commission Status</th>
+                    <th className="py-3 px-4">Commission Date</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {isLoadingCommissionHistory ? (
+                    <tr>
+                      <td colSpan={9} className="py-10 text-center text-slate-400">
+                        <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-blue-600" />
+                        Loading referral commission ledger...
+                      </td>
+                    </tr>
+                  ) : paginatedCommissionHistory.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="py-10 text-center text-slate-500">
+                        {commissionHistoryResult?.status === 'error'
+                          ? 'Deploy Migration 14 in Supabase SQL Editor to track automatic first-deposit commissions.'
+                          : 'No referral commissions recorded yet. Commissions credit automatically when a referred user completes their first approved deposit.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    paginatedCommissionHistory.map((item) => (
+                      <tr key={item.id} className="hover:bg-slate-50/70">
+                        <td className="py-3.5 px-4 font-semibold text-slate-900">
+                          {item.referrer_name}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-blue-700">
+                            {item.referrer_referral_id}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyText(item.referrer_referral_id, `comm-ref:${item.id}`)
+                              }
+                              className="p-0.5 rounded hover:bg-slate-200 text-slate-400 hover:text-slate-700 cursor-pointer"
+                              title="Copy Referrer Referral ID"
+                            >
+                              {copiedCodeKey === `comm-ref:${item.id}` ? (
+                                <Check className="w-3 h-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                            </button>
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4 font-medium text-slate-900">
+                          {item.referred_user_name}
+                        </td>
+                        <td className="py-3.5 px-4 font-mono text-slate-600 tabular-nums">
+                          FV-{item.referred_user_id}
+                          {item.referred_user_code &&
+                          item.referred_user_code !== `FV-${item.referred_user_id}`
+                            ? ` (${item.referred_user_code})`
+                            : ''}
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
+                          ₹{item.first_approved_deposit_amount.toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-600 tabular-nums">
+                          +₹{item.commission_amount.toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          {item.deposit_verification_status === 'approved' ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[11px] font-semibold">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Approved
+                            </span>
+                          ) : item.deposit_verification_status === 'rejected' ? (
+                            <span className="inline-flex items-center gap-1 text-rose-700 bg-rose-50 px-2 py-0.5 rounded text-[11px] font-semibold">
+                              <XCircle className="w-3 h-3" />
+                              Rejected
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-amber-700 bg-amber-50 px-2 py-0.5 rounded text-[11px] font-semibold">
+                              <Clock className="w-3 h-3" />
+                              Pending
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          {item.commission_status === 'credited' ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[11px] font-semibold">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Credited
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-rose-700 bg-rose-50 px-2 py-0.5 rounded text-[11px] font-semibold">
+                              <XCircle className="w-3 h-3" />
+                              Reversed
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 text-[11px] text-slate-500 font-mono tabular-nums whitespace-nowrap">
+                          {new Date(item.created_at).toLocaleString([], {
+                            dateStyle: 'medium',
+                            timeStyle: 'short',
+                          })}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {filteredCommissionHistory.length > COMMISSION_PAGE_SIZE && (
+              <div className="px-4 py-3 border-t border-slate-200 bg-slate-50/60 flex items-center justify-between text-xs text-slate-600">
+                <span className="tabular-nums">
+                  Page {safeCommissionPage} of {totalCommissionPages} ·{' '}
+                  {filteredCommissionHistory.length} total records
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={safeCommissionPage <= 1}
+                    onClick={() => setCommissionPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-50 cursor-pointer font-semibold"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeCommissionPage >= totalCommissionPages}
+                    onClick={() => setCommissionPage((p) => Math.min(totalCommissionPages, p + 1))}
+                    className="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-50 cursor-pointer font-semibold"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ================================================================= */}
       {/* TAB 1: USERS & REFERRAL NUMBERS DIRECTORY                         */}

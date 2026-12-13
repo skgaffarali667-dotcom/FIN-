@@ -1705,7 +1705,39 @@ CREATE POLICY "Users read own wallet transactions" ON public.wallet_transactions
     )
   );
 
--- Atomic Deposit Approval RPC (row-locks user + payment_request, prevents double credit)
+-- Referral Commission Settings & Permanent First-Deposit Commission Ledger
+CREATE TABLE IF NOT EXISTS public.referral_commission_settings (
+  id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  is_enabled boolean NOT NULL DEFAULT true,
+  commission_amount numeric(14,2) NOT NULL DEFAULT 100 CHECK (commission_amount >= 0),
+  updated_by text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.referral_commission_settings (id, is_enabled, commission_amount, updated_by)
+SELECT 1, true, 100, 'system_setup'
+WHERE NOT EXISTS (SELECT 1 FROM public.referral_commission_settings WHERE id = 1)
+ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS public.referral_commissions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  referrer_user_id bigint NOT NULL REFERENCES public.fundora_users(id) ON DELETE RESTRICT,
+  referred_user_id bigint NOT NULL REFERENCES public.fundora_users(id) ON DELETE RESTRICT,
+  deposit_id uuid NOT NULL REFERENCES public.payment_requests(id) ON DELETE RESTRICT,
+  deposit_amount numeric(14,2) NOT NULL CHECK (deposit_amount > 0),
+  commission_amount numeric(14,2) NOT NULL CHECK (commission_amount >= 0),
+  status text NOT NULL DEFAULT 'credited' CHECK (status IN ('credited', 'reversed')),
+  wallet_transaction_id uuid REFERENCES public.wallet_transactions(id) ON DELETE RESTRICT,
+  approved_by text,
+  notes text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT uq_referral_commissions_referred_user UNIQUE (referred_user_id),
+  CONSTRAINT uq_referral_commissions_deposit UNIQUE (deposit_id),
+  CONSTRAINT chk_referral_commissions_no_self CHECK (referrer_user_id <> referred_user_id)
+);
+
+-- Atomic Deposit Approval RPC (row-locks user + payment_request, prevents double credit, and credits first-deposit referral commission)
 CREATE OR REPLACE FUNCTION public.approve_deposit_atomic(
   p_tx_id uuid,
   p_admin_email text,
@@ -1718,10 +1750,19 @@ SET search_path = public
 AS $$
 DECLARE
   v_tx record;
+  v_referred_user public.fundora_users%ROWTYPE;
+  v_referrer public.fundora_users%ROWTYPE;
   v_cur_bal numeric;
   v_new_bal numeric;
-  v_user_name text;
-  v_user_mobile text;
+  v_ref_cur_bal numeric;
+  v_ref_new_bal numeric;
+  v_admin_actor text := coalesce(nullif(trim(coalesce(auth.jwt() ->> 'email', '')), ''), nullif(trim(p_admin_email), ''), 'admin');
+  v_clean_note text := coalesce(nullif(trim(p_note), ''), 'Deposit Approved');
+  v_has_prior_approved_deposit boolean := false;
+  v_settings public.referral_commission_settings%ROWTYPE;
+  v_comm_id uuid := NULL;
+  v_wallet_tx_id uuid := NULL;
+  v_comm_ref text;
 BEGIN
   IF NOT (public.has_admin_permission('payments') OR public.is_super_admin()) THEN
     RAISE EXCEPTION 'Permission denied for deposit verification.';
@@ -1737,6 +1778,9 @@ BEGIN
   IF v_tx.status <> 'pending' THEN
     RAISE EXCEPTION 'Deposit is already processed (%). Double-credit blocked.', v_tx.status;
   END IF;
+  IF v_tx.amount IS NULL OR v_tx.amount <= 0 THEN
+    RAISE EXCEPTION 'Invalid deposit amount (%). Amount must be positive.', v_tx.amount;
+  END IF;
 
   IF v_tx.utr_number IS NOT NULL AND length(trim(v_tx.utr_number)) > 0 THEN
     IF EXISTS (
@@ -1750,8 +1794,8 @@ BEGIN
     END IF;
   END IF;
 
-  SELECT coalesce(wallet_balance, 0), full_name, mobile
-  INTO v_cur_bal, v_user_name, v_user_mobile
+  SELECT *
+  INTO v_referred_user
   FROM public.fundora_users
   WHERE id::text = regexp_replace(v_tx.user_id, '^FV-', '', 'i')
   FOR UPDATE;
@@ -1760,6 +1804,16 @@ BEGIN
     RAISE EXCEPTION 'Target user account (%) not found in public.fundora_users.', v_tx.user_id;
   END IF;
 
+  v_has_prior_approved_deposit := EXISTS (
+    SELECT 1
+    FROM public.payment_requests pr
+    WHERE pr.id <> p_tx_id
+      AND pr.type = 'deposit'
+      AND pr.status = 'approved'
+      AND (pr.user_id = v_referred_user.id::text OR pr.user_id = ('FV-' || v_referred_user.id::text))
+  );
+
+  v_cur_bal := coalesce(v_referred_user.wallet_balance, 0);
   v_new_bal := v_cur_bal + v_tx.amount;
 
   PERFORM set_config('finvoyage.trusted_rpc', '1', true);
@@ -1767,7 +1821,7 @@ BEGIN
   UPDATE public.payment_requests
   SET status = 'approved',
       admin_notes = p_note,
-      verified_by = p_admin_email,
+      verified_by = v_admin_actor,
       verified_at = now(),
       processed_at = now(),
       updated_at = now()
@@ -1775,23 +1829,98 @@ BEGIN
 
   UPDATE public.fundora_users
   SET wallet_balance = v_new_bal, updated_at = now()
-  WHERE id::text = regexp_replace(v_tx.user_id, '^FV-', '', 'i');
+  WHERE id = v_referred_user.id;
 
   INSERT INTO public.wallet_transactions(
     user_id, user_name, user_phone, type, amount, balance_before, balance_after, description, reference_id, admin_email
   )
   VALUES (
     v_tx.user_id,
-    coalesce(v_tx.user_name, v_user_name),
-    coalesce(v_tx.user_phone, v_user_mobile),
+    coalesce(v_tx.user_name, v_referred_user.full_name),
+    coalesce(v_tx.user_phone, v_referred_user.mobile),
     'deposit',
     v_tx.amount,
     v_cur_bal,
     v_new_bal,
-    coalesce(nullif(trim(p_note), ''), 'Deposit Approved'),
+    v_clean_note,
     'deposit:' || p_tx_id::text,
-    p_admin_email
+    v_admin_actor
   );
+
+  IF coalesce(v_referred_user.is_root_user, false) = false
+     AND coalesce(v_referred_user.is_legacy_user, false) = false
+     AND v_referred_user.referred_by_user_id IS NOT NULL
+     AND v_referred_user.referred_by_user_id <> v_referred_user.id
+     AND v_has_prior_approved_deposit = false THEN
+
+    PERFORM pg_advisory_xact_lock(74001, v_referred_user.id);
+
+    SELECT * INTO v_settings FROM public.referral_commission_settings WHERE id = 1;
+
+    IF FOUND
+       AND coalesce(v_settings.is_enabled, false) = true
+       AND coalesce(v_settings.commission_amount, 0) > 0
+       AND NOT EXISTS (
+         SELECT 1 FROM public.referral_commissions rc WHERE rc.referred_user_id = v_referred_user.id
+       ) THEN
+
+      SELECT * INTO v_referrer
+      FROM public.fundora_users fu
+      WHERE fu.id = v_referred_user.referred_by_user_id
+      FOR UPDATE;
+
+      IF FOUND
+         AND coalesce(v_referrer.is_active, true) = true
+         AND coalesce(v_referrer.is_blocked, false) = false
+         AND coalesce(v_referrer.is_deactivated, false) = false
+         AND coalesce(v_referrer.referral_status, 'active') = 'active' THEN
+
+        v_comm_ref := 'referral_comm:' || v_referred_user.id::text;
+
+        IF NOT EXISTS (
+          SELECT 1 FROM public.wallet_transactions wt WHERE wt.reference_id = v_comm_ref AND wt.type = 'referral'
+        ) THEN
+          INSERT INTO public.referral_commissions (
+            referrer_user_id, referred_user_id, deposit_id, deposit_amount, commission_amount, status, approved_by, notes
+          )
+          VALUES (
+            v_referrer.id, v_referred_user.id, p_tx_id, v_tx.amount, v_settings.commission_amount, 'credited', v_admin_actor,
+            'Automatic first approved deposit referral commission'
+          )
+          ON CONFLICT (referred_user_id) DO NOTHING
+          RETURNING id INTO v_comm_id;
+
+          IF v_comm_id IS NOT NULL THEN
+            v_ref_cur_bal := coalesce(v_referrer.wallet_balance, 0);
+            v_ref_new_bal := v_ref_cur_bal + v_settings.commission_amount;
+
+            UPDATE public.fundora_users
+            SET wallet_balance = v_ref_new_bal, updated_at = now()
+            WHERE id = v_referrer.id;
+
+            INSERT INTO public.wallet_transactions(
+              user_id, user_name, user_phone, type, amount, balance_before, balance_after, description, reference_id, admin_email
+            )
+            VALUES (
+              v_referrer.id::text,
+              v_referrer.full_name,
+              v_referrer.mobile,
+              'referral',
+              v_settings.commission_amount,
+              v_ref_cur_bal,
+              v_ref_new_bal,
+              'Referral Commission: First deposit approved for ' || coalesce(nullif(trim(v_referred_user.full_name), ''), 'FV-' || v_referred_user.id::text),
+              v_comm_ref,
+              v_admin_actor
+            )
+            RETURNING id INTO v_wallet_tx_id;
+
+            UPDATE public.referral_commissions SET wallet_transaction_id = v_wallet_tx_id WHERE id = v_comm_id;
+          END IF;
+        END IF;
+      END IF;
+    END IF;
+  END IF;
 END;
 $$;
 

@@ -1,3 +1,4 @@
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { assertOnline, getSupabase, getSupabaseConfig, isNetworkOnline, normalizeSupabaseUrl } from './supabase';
 import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
 import {
@@ -29,6 +30,9 @@ import {
   PaymentStatus,
   PaymentTransaction,
   PROTECTED_SUPER_ADMIN_ID,
+  ReferralCommissionRecord,
+  ReferralCommissionSettings,
+  ReferralCommissionSummary,
   ReferralRecord,
   SchemaRequirementCheck,
   SeatBooking,
@@ -36,6 +40,7 @@ import {
   SupportTicketReply,
   UserActivityState,
   UserProfile,
+  UserReferralDashboardData,
   VERIFIED_MERCHANT_UPI_ID,
   WalletLedgerEntry,
   Winner,
@@ -44,9 +49,11 @@ import {
   appendSupportTicketReply,
   buildNotificationInsertPayload,
   DEFAULT_CLEAN_APP_SETTINGS,
+  DEFAULT_REFERRAL_COMMISSION_SETTINGS,
   normalizeCampaignDate,
   normalizeSupportTicketReplyHistory,
   validateAppSettingsInput,
+  validateReferralCommissionSettingsInput,
 } from './finvoyageDomainHelpers';
 
 export interface DatabaseAuditReport {
@@ -4433,6 +4440,16 @@ const MASTER_SCHEMA_REQUIREMENTS: {
     expectedColumns: ['id', 'referrer_id', 'referred_user_id', 'reward_amount', 'status', 'created_at'],
   },
   {
+    table: 'referral_commission_settings',
+    purpose: 'Super Admin fixed INR referral commission toggle & rate',
+    expectedColumns: ['id', 'is_enabled', 'commission_amount', 'updated_by', 'updated_at'],
+  },
+  {
+    table: 'referral_commissions',
+    purpose: 'Immutable first-approved-deposit referral commission ledger (1 per referred user)',
+    expectedColumns: ['id', 'referrer_user_id', 'referred_user_id', 'deposit_id', 'deposit_amount', 'commission_amount', 'status', 'created_at'],
+  },
+  {
     table: 'support_tickets',
     purpose: 'User Help Desk inquiries, attachments, assignment & replies',
     expectedColumns: ['id', 'user_id', 'subject', 'message', 'attachment_url', 'priority', 'status', 'assigned_admin', 'admin_reply', 'replied_at'],
@@ -4565,6 +4582,10 @@ export async function inspectFullSystemSchema(): Promise<FullSchemaInspectionRep
     'reply_support_ticket_atomic',
     'upsert_user_fcm_token',
     'get_notification_target_tokens',
+    'update_referral_commission_settings',
+    'get_admin_referral_commission_summary',
+    'get_admin_referral_commission_history',
+    'get_my_referral_commission_dashboard',
   ];
 
   if (fullSchema.ok) {
@@ -4804,3 +4825,408 @@ export async function fetchSupportTickets(): Promise<SupportTicket[]> {
 }
 
 export const replySupportTicket = replyToSupportTicket;
+
+// ====================================================================
+// 9. REFERRAL COMMISSION MANAGEMENT & MEMBER REFERRAL PORTAL
+// ====================================================================
+
+export async function fetchReferralCommissionOverview(): Promise<{
+  summary: ReferralCommissionSummary;
+  isLiveDb: boolean;
+  error?: string;
+}> {
+  const fallback: ReferralCommissionSummary = {
+    is_enabled: DEFAULT_REFERRAL_COMMISSION_SETTINGS.is_enabled,
+    commission_amount: DEFAULT_REFERRAL_COMMISSION_SETTINGS.commission_amount,
+    updated_by: null,
+    updated_at: null,
+    total_commission_paid: 0,
+    total_successful_rewards: 0,
+    pending_referred_users: 0,
+    pending_deposit_reviews: 0,
+    total_pending_rewards: 0,
+  };
+
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { summary: fallback, isLiveDb: false, error: 'Supabase client is not connected.' };
+  }
+
+  try {
+    const { data, error } = await supabase.rpc('get_admin_referral_commission_summary');
+    if (!error && data && typeof data === 'object') {
+      const row = data as Record<string, unknown>;
+      return {
+        summary: {
+          is_enabled: row.is_enabled !== false,
+          commission_amount: Number(row.commission_amount ?? 100),
+          updated_by: row.updated_by ? String(row.updated_by) : null,
+          updated_at: row.updated_at ? String(row.updated_at) : null,
+          total_commission_paid: Number(row.total_commission_paid ?? 0),
+          total_successful_rewards: Number(row.total_successful_rewards ?? 0),
+          pending_referred_users: Number(row.pending_referred_users ?? 0),
+          pending_deposit_reviews: Number(row.pending_deposit_reviews ?? 0),
+          total_pending_rewards: Number(row.total_pending_rewards ?? 0),
+        },
+        isLiveDb: true,
+      };
+    }
+
+    // Fallback check when Migration 14 RPC has not been applied yet: inspect base settings table if present
+    const settingsInfo = await getExposedTableInfo('referral_commission_settings');
+    if (settingsInfo.checked && !settingsInfo.exists) {
+      const appSettings = await fetchAppSettingsWithMeta();
+      return {
+        summary: {
+          ...fallback,
+          commission_amount: Number(appSettings.settings.referral_bonus ?? 100),
+        },
+        isLiveDb: false,
+        error:
+          'Migration 14 (`public.referral_commission_settings` & `public.referral_commissions`) is not deployed in Supabase yet.',
+      };
+    }
+
+    const { data: sRow, error: sErr } = await supabase
+      .from('referral_commission_settings')
+      .select('*')
+      .eq('id', 1)
+      .maybeSingle();
+
+    if (sErr) {
+      return { summary: fallback, isLiveDb: false, error: error?.message || sErr.message };
+    }
+
+    return {
+      summary: {
+        ...fallback,
+        is_enabled: sRow?.is_enabled !== false,
+        commission_amount: Number(sRow?.commission_amount ?? 100),
+        updated_by: sRow?.updated_by || null,
+        updated_at: sRow?.updated_at || null,
+      },
+      isLiveDb: true,
+      error: error?.message,
+    };
+  } catch (err: unknown) {
+    return {
+      summary: fallback,
+      isLiveDb: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function saveReferralCommissionSettings(input: {
+  is_enabled: boolean;
+  commission_amount: number;
+}): Promise<ReferralCommissionSettings> {
+  requireSuperAdmin();
+  assertOnline('Updating referral commission settings');
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client is not connected.');
+
+  const validated = validateReferralCommissionSettingsInput(input);
+
+  const { data, error } = await supabase.rpc('update_referral_commission_settings', {
+    p_is_enabled: validated.is_enabled,
+    p_commission_amount: validated.commission_amount,
+  });
+
+  if (error) {
+    if (/PGRST202|does not exist|schema cache/i.test(error.message)) {
+      throw new Error(
+        'Migration 14 RPC `update_referral_commission_settings` is not deployed in Supabase yet. Run Migration 14 in Supabase SQL Editor first.'
+      );
+    }
+    throw new Error(`Failed saving referral commission settings: ${error.message}`);
+  }
+
+  const row = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  return {
+    id: 1,
+    is_enabled: row.is_enabled !== undefined ? Boolean(row.is_enabled) : validated.is_enabled,
+    commission_amount: Number(row.commission_amount ?? validated.commission_amount),
+    updated_by: row.updated_by ? String(row.updated_by) : null,
+    updated_at: row.updated_at ? String(row.updated_at) : new Date().toISOString(),
+  };
+}
+
+export async function fetchReferralCommissionsWithDiagnostics(): Promise<
+  FeatureQueryResult<ReferralCommissionRecord[]>
+> {
+  const startTime = Date.now();
+  const config = getSupabaseConfig();
+  const supabase = getSupabase();
+  if (!supabase || !config.url || !config.anonKey) {
+    return {
+      data: [],
+      status: 'unconfigured',
+      error: 'Supabase credentials missing.',
+      tableProbed: 'referral_commissions',
+      rowCount: 0,
+      detectedColumns: [],
+    };
+  }
+
+  try {
+    const { data, error } = await supabase.rpc('get_admin_referral_commission_history');
+    if (!error && Array.isArray(data)) {
+      const mapped: ReferralCommissionRecord[] = data.map((row: any) => ({
+        id: String(row.id),
+        referrer_user_id: String(row.referrer_user_id),
+        referrer_name: String(row.referrer_name || `User FV-${row.referrer_user_id}`),
+        referrer_referral_id: String(row.referrer_referral_id || `FV-${row.referrer_user_id}`),
+        referred_user_id: String(row.referred_user_id),
+        referred_user_name: String(row.referred_user_name || `User FV-${row.referred_user_id}`),
+        referred_user_code: String(row.referred_user_code || `FV-${row.referred_user_id}`),
+        deposit_id: String(row.deposit_id),
+        first_approved_deposit_amount: Number(row.first_approved_deposit_amount ?? row.deposit_amount ?? 0),
+        commission_amount: Number(row.commission_amount ?? 0),
+        deposit_verification_status:
+          row.deposit_verification_status === 'rejected'
+            ? 'rejected'
+            : row.deposit_verification_status === 'pending'
+            ? 'pending'
+            : 'approved',
+        commission_status:
+          row.commission_status === 'reversed'
+            ? 'reversed'
+            : row.commission_status === 'pending'
+            ? 'pending'
+            : 'credited',
+        approved_by: row.approved_by || null,
+        created_at: String(row.created_at || new Date().toISOString()),
+      }));
+
+      return {
+        data: mapped,
+        status: mapped.length === 0 ? 'empty' : 'success',
+        error: null,
+        tableProbed: 'referral_commissions',
+        rowCount: mapped.length,
+        detectedColumns: [
+          'referrer_name',
+          'referrer_referral_id',
+          'referred_user_name',
+          'referred_user_id',
+          'first_approved_deposit_amount',
+          'commission_amount',
+          'deposit_verification_status',
+          'commission_status',
+          'created_at',
+        ],
+        httpStatus: 200,
+        queryDurationMs: Date.now() - startTime,
+      };
+    }
+
+    const tblInfo = await getExposedTableInfo('referral_commissions');
+    if (tblInfo.checked && !tblInfo.exists) {
+      return {
+        data: [],
+        status: 'error',
+        error:
+          'Migration 14 (`public.referral_commissions`) is not deployed in Supabase yet. Run Migration 14 in Supabase SQL Editor.',
+        tableProbed: 'referral_commissions',
+        rowCount: 0,
+        detectedColumns: [],
+        httpStatus: 404,
+        queryDurationMs: Date.now() - startTime,
+      };
+    }
+
+    return {
+      data: [],
+      status: 'error',
+      error: error?.message || 'Failed fetching referral commission history.',
+      tableProbed: 'referral_commissions',
+      rowCount: 0,
+      detectedColumns: [],
+      queryDurationMs: Date.now() - startTime,
+    };
+  } catch (err: unknown) {
+    return {
+      data: [],
+      status: 'error',
+      error: err instanceof Error ? err.message : String(err),
+      tableProbed: 'referral_commissions',
+      rowCount: 0,
+      detectedColumns: [],
+      queryDurationMs: Date.now() - startTime,
+    };
+  }
+}
+
+export interface MemberPortalSessionBundle {
+  accessToken: string;
+  refreshToken: string;
+  userSummary: {
+    id: string;
+    fullName: string;
+    referralCode: string;
+  };
+}
+
+/**
+ * Creates an isolated in-memory Supabase client (persistSession: false) for Member Referral Dashboard
+ * requests so user logins NEVER overwrite or conflict with Admin Panel sessions or recovery tokens.
+ */
+function createIsolatedMemberSupabaseClient(accessToken?: string): SupabaseClient {
+  const config = getSupabaseConfig();
+  if (!config.url || !config.anonKey) {
+    throw new Error('Supabase configuration is missing.');
+  }
+  return createClient(normalizeSupabaseUrl(config.url), config.anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    global: accessToken
+      ? {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }
+      : undefined,
+  });
+}
+
+export async function authenticateMemberPortal(params: {
+  mode: 'login' | 'signup';
+  mobile: string;
+  password: string;
+  fullName?: string;
+  referralCode?: string;
+}): Promise<{
+  session: MemberPortalSessionBundle;
+  dashboard: UserReferralDashboardData;
+}> {
+  assertOnline(params.mode === 'signup' ? 'Member registration' : 'Member login');
+
+  const digits = params.mobile.replace(/\D/g, '');
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  if (!/^\d{10}$/.test(last10)) {
+    throw new Error('Please enter a valid 10-digit mobile number.');
+  }
+  if (!params.password || params.password.length < 6) {
+    throw new Error('Password must be at least 6 characters.');
+  }
+  if (params.mode === 'signup') {
+    if (!params.fullName || params.fullName.trim().length < 2) {
+      throw new Error('Full name (at least 2 characters) is required.');
+    }
+    if (!params.referralCode || !params.referralCode.trim()) {
+      throw new Error('Valid Sponsor Referral Number is mandatory for registration.');
+    }
+  }
+
+  const memberClient = createIsolatedMemberSupabaseClient();
+  const { data, error } = await memberClient.functions.invoke('mobile-auth-bridge', {
+    body: {
+      mode: params.mode,
+      mobile: last10,
+      password: params.password,
+      ...(params.mode === 'signup'
+        ? {
+            full_name: params.fullName!.trim(),
+            referral_code: params.referralCode!.trim().toUpperCase(),
+          }
+        : {}),
+    },
+  });
+
+  if (error || !data?.session?.access_token) {
+    let serverErr = data?.error || '';
+    try {
+      const ctx = (error as any)?.context;
+      if (!serverErr && ctx && typeof ctx.json === 'function') {
+        const parsed = await ctx.json();
+        serverErr = parsed?.error || '';
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new Error(serverErr || error?.message || 'Unable to authenticate member account.');
+  }
+
+  const accessToken = String(data.session.access_token);
+  const refreshToken = String(data.session.refresh_token || '');
+  const session: MemberPortalSessionBundle = {
+    accessToken,
+    refreshToken,
+    userSummary: {
+      id: String(data.user?.id || ''),
+      fullName: String(data.user?.full_name || params.fullName || 'FINVOYAGE Member'),
+      referralCode: String(data.user?.referral_code || `FV-${data.user?.id || ''}`),
+    },
+  };
+
+  const dashboard = await fetchMemberReferralDashboardWithSession(session);
+  return { session, dashboard };
+}
+
+export async function fetchMemberReferralDashboardWithSession(
+  session: MemberPortalSessionBundle
+): Promise<UserReferralDashboardData> {
+  assertOnline('Loading member referral dashboard');
+  const authedMemberClient = createIsolatedMemberSupabaseClient(session.accessToken);
+  if (session.refreshToken) {
+    await authedMemberClient.auth.setSession({
+      access_token: session.accessToken,
+      refresh_token: session.refreshToken,
+    });
+  }
+
+  const { data, error } = await authedMemberClient.rpc('get_my_referral_commission_dashboard');
+  if (error) {
+    if (/PGRST202|does not exist|schema cache/i.test(error.message)) {
+      throw new Error(
+        'Referral Commission Dashboard RPC (`get_my_referral_commission_dashboard`) is not deployed yet. Deploy Migration 14 first.'
+      );
+    }
+    throw new Error(error.message);
+  }
+
+  const payload = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  const rawHistory = Array.isArray(payload.history) ? payload.history : [];
+
+  return {
+    user_id: String(payload.user_id ?? session.userSummary.id ?? ''),
+    full_name: String(payload.full_name ?? session.userSummary.fullName ?? 'FINVOYAGE Member'),
+    my_referral_id: String(payload.my_referral_id ?? session.userSummary.referralCode ?? ''),
+    referral_status: payload.referral_status === 'disabled' ? 'disabled' : 'active',
+    commission_enabled: payload.commission_enabled !== false,
+    active_commission_amount: Number(payload.active_commission_amount ?? 0),
+    total_referred_users: Number(payload.total_referred_users ?? 0),
+    pending_referred_users: Number(payload.pending_referred_users ?? 0),
+    pending_referral_rewards: Number(payload.pending_referral_rewards ?? 0),
+    successful_referral_rewards: Number(payload.successful_referral_rewards ?? 0),
+    total_earned_commission: Number(payload.total_earned_commission ?? 0),
+    history: rawHistory.map((item: any) => ({
+      referred_user_name: String(item.referred_user_name || 'FINVOYAGE Member'),
+      referred_user_referral_id: String(item.referred_user_referral_id || ''),
+      joined_at: String(item.joined_at || new Date().toISOString()),
+      first_deposit_status:
+        item.first_deposit_status === 'approved'
+          ? 'approved'
+          : item.first_deposit_status === 'pending_review'
+          ? 'pending_review'
+          : 'awaiting_deposit',
+      commission_amount: Number(item.commission_amount ?? 0),
+      commission_status:
+        item.commission_status === 'credited'
+          ? 'credited'
+          : item.commission_status === 'reversed'
+          ? 'reversed'
+          : item.commission_status === 'disabled'
+          ? 'disabled'
+          : item.commission_status === 'not_eligible'
+          ? 'not_eligible'
+          : 'pending',
+      commission_date: item.commission_date ? String(item.commission_date) : null,
+    })),
+  };
+}
+

@@ -356,6 +356,69 @@ export interface ReferralRecord {
   paid_at?: string;
 }
 
+export interface ReferralCommissionSettings {
+  id: number;
+  is_enabled: boolean;
+  commission_amount: number;
+  updated_by?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ReferralCommissionSummary {
+  is_enabled: boolean;
+  commission_amount: number;
+  updated_by?: string | null;
+  updated_at?: string | null;
+  total_commission_paid: number;
+  total_successful_rewards: number;
+  pending_referred_users: number;
+  pending_deposit_reviews: number;
+  total_pending_rewards: number;
+}
+
+export interface ReferralCommissionRecord {
+  id: string;
+  referrer_user_id: string;
+  referrer_name: string;
+  referrer_referral_id: string;
+  referred_user_id: string;
+  referred_user_name: string;
+  referred_user_code: string;
+  deposit_id: string;
+  first_approved_deposit_amount: number;
+  commission_amount: number;
+  deposit_verification_status: 'pending' | 'approved' | 'rejected';
+  commission_status: 'credited' | 'reversed' | 'pending';
+  approved_by?: string | null;
+  created_at: string;
+}
+
+export interface UserReferralDashboardHistoryItem {
+  referred_user_name: string;
+  referred_user_referral_id: string;
+  joined_at: string;
+  first_deposit_status: 'approved' | 'pending_review' | 'awaiting_deposit';
+  commission_amount: number;
+  commission_status: 'credited' | 'pending' | 'disabled' | 'reversed' | 'not_eligible';
+  commission_date?: string | null;
+}
+
+export interface UserReferralDashboardData {
+  user_id: string;
+  full_name: string;
+  my_referral_id: string;
+  referral_status: 'active' | 'disabled';
+  commission_enabled: boolean;
+  active_commission_amount: number;
+  total_referred_users: number;
+  pending_referred_users: number;
+  pending_referral_rewards: number;
+  successful_referral_rewards: number;
+  total_earned_commission: number;
+  history: UserReferralDashboardHistoryItem[];
+}
+
 export interface AppNotification {
   id: string;
   title: string;

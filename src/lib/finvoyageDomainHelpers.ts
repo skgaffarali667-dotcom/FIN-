@@ -546,3 +546,415 @@ export function buildReferralHierarchy(users: UserProfile[]): ReferralHierarchyG
     },
   };
 }
+
+// ============================================================================
+// REFERRAL COMMISSION ELIGIBILITY, SUMMARY & ATOMIC LEDGER SIMULATION HELPERS
+// ============================================================================
+
+import type {
+  PaymentTransaction,
+  ReferralCommissionRecord,
+  ReferralCommissionSettings,
+  ReferralCommissionSummary,
+  UserReferralDashboardData,
+  UserReferralDashboardHistoryItem,
+  WalletLedgerEntry,
+} from '../types/finvoyage';
+
+export const DEFAULT_REFERRAL_COMMISSION_SETTINGS: ReferralCommissionSettings = {
+  id: 1,
+  is_enabled: true,
+  commission_amount: 100,
+  updated_by: 'system_default',
+};
+
+export function validateReferralCommissionSettingsInput(input: {
+  is_enabled: boolean;
+  commission_amount: number;
+}): { is_enabled: boolean; commission_amount: number } {
+  const amt = Number(input.commission_amount);
+  if (!Number.isFinite(amt) || amt < 0 || amt > 1_000_000) {
+    throw new Error('Commission amount must be between ₹0 and ₹10,00,000.');
+  }
+  return {
+    is_enabled: Boolean(input.is_enabled),
+    commission_amount: Math.round(amt * 100) / 100,
+  };
+}
+
+export function isEligibleForFirstDepositCommission(params: {
+  referredUser: UserProfile;
+  referrerUser?: UserProfile | null;
+  settings: Pick<ReferralCommissionSettings, 'is_enabled' | 'commission_amount'>;
+  existingApprovedDepositsForUser: number;
+  existingCommissionsForUser: number;
+}): { eligible: boolean; reason: string; amount: number } {
+  const { referredUser, referrerUser, settings, existingApprovedDepositsForUser, existingCommissionsForUser } =
+    params;
+
+  if (referredUser.is_root_user) {
+    return { eligible: false, reason: 'Root user has no sponsor.', amount: 0 };
+  }
+  if (referredUser.is_legacy_user || !referredUser.referred_by_user_id) {
+    return { eligible: false, reason: 'Legacy or unsponsored user.', amount: 0 };
+  }
+  if (normalizeUserIdKey(referredUser.referred_by_user_id) === normalizeUserIdKey(referredUser.id)) {
+    return { eligible: false, reason: 'Self-referral is blocked.', amount: 0 };
+  }
+  if (existingApprovedDepositsForUser > 0) {
+    return { eligible: false, reason: 'First approved deposit already completed.', amount: 0 };
+  }
+  if (existingCommissionsForUser > 0) {
+    return { eligible: false, reason: 'Commission already credited for this referred user.', amount: 0 };
+  }
+  if (!settings.is_enabled || settings.commission_amount <= 0) {
+    return { eligible: false, reason: 'Referral commission is currently disabled or ₹0.', amount: 0 };
+  }
+  if (!referrerUser || !isUserAccountActive(referrerUser) || referrerUser.referral_status === 'disabled') {
+    return { eligible: false, reason: 'Sponsor account is missing, inactive, or referral disabled.', amount: 0 };
+  }
+  return {
+    eligible: true,
+    reason: 'Eligible for first approved deposit commission.',
+    amount: Math.round(Number(settings.commission_amount) * 100) / 100,
+  };
+}
+
+export interface AtomicCommissionLedgerState {
+  settings: ReferralCommissionSettings;
+  users: Map<string, UserProfile>;
+  deposits: Map<string, PaymentTransaction>;
+  commissionsByReferredUser: Map<string, ReferralCommissionRecord>;
+  walletTransactions: WalletLedgerEntry[];
+  processedDepositIds: Set<string>;
+}
+
+/**
+ * Deterministic single-writer state machine mirroring `public.approve_deposit_atomic`
+ * + `public.reject_deposit_atomic` + concurrency locking guarantees.
+ */
+export function applyAtomicDepositDecisionInState(
+  state: AtomicCommissionLedgerState,
+  params: {
+    depositId: string;
+    decision: 'approve' | 'reject';
+    adminEmail: string;
+    note?: string;
+    nowIso?: string;
+  }
+): {
+  deposit: PaymentTransaction;
+  commissionAwarded: ReferralCommissionRecord | null;
+} {
+  const tx = state.deposits.get(params.depositId);
+  if (!tx) {
+    throw new Error('Deposit record not found.');
+  }
+  if (tx.type !== 'deposit') {
+    throw new Error(`Transaction ${tx.id} is type ${tx.type}, expected deposit.`);
+  }
+  if (tx.status !== 'pending' || state.processedDepositIds.has(tx.id)) {
+    throw new Error(`Deposit is already processed (${tx.status}). Double-credit blocked.`);
+  }
+
+  const nowIso = params.nowIso || new Date().toISOString();
+
+  if (params.decision === 'reject') {
+    const rejected: PaymentTransaction = {
+      ...tx,
+      status: 'rejected',
+      rejection_reason: params.note || 'Rejected by Admin',
+      verified_by: params.adminEmail,
+      verified_at: nowIso,
+      processed_at: nowIso,
+    };
+    state.deposits.set(tx.id, rejected);
+    state.processedDepositIds.add(tx.id);
+    return { deposit: rejected, commissionAwarded: null };
+  }
+
+  const userKey = normalizeUserIdKey(tx.user_id);
+  const referredUser = state.users.get(userKey);
+  if (!referredUser) {
+    throw new Error(`Target user account (${tx.user_id}) not found.`);
+  }
+  if (!Number.isFinite(tx.amount) || tx.amount <= 0) {
+    throw new Error('Deposit amount must be greater than ₹0.');
+  }
+
+  // Count prior approved deposits for the referred user BEFORE marking this deposit approved
+  let priorApprovedCount = 0;
+  for (const existing of state.deposits.values()) {
+    if (
+      existing.id !== tx.id &&
+      existing.type === 'deposit' &&
+      existing.status === 'approved' &&
+      normalizeUserIdKey(existing.user_id) === userKey
+    ) {
+      priorApprovedCount += 1;
+    }
+  }
+
+  const curBal = Number(referredUser.wallet_balance || 0);
+  const nextBal = curBal + Number(tx.amount);
+  const updatedReferredUser: UserProfile = {
+    ...referredUser,
+    wallet_balance: nextBal,
+  };
+  state.users.set(userKey, updatedReferredUser);
+
+  const approvedDeposit: PaymentTransaction = {
+    ...tx,
+    status: 'approved',
+    admin_notes: params.note || 'Verified via Central Admin',
+    verified_by: params.adminEmail,
+    verified_at: nowIso,
+    processed_at: nowIso,
+  };
+  state.deposits.set(tx.id, approvedDeposit);
+  state.processedDepositIds.add(tx.id);
+
+  state.walletTransactions.push({
+    id: `wtx-dep-${tx.id}`,
+    user_id: userKey,
+    user_name: referredUser.full_name,
+    user_phone: referredUser.phone,
+    type: 'deposit',
+    amount: Number(tx.amount),
+    balance_before: curBal,
+    balance_after: nextBal,
+    description: params.note || 'Deposit Approved',
+    reference_id: `deposit:${tx.id}`,
+    admin_email: params.adminEmail,
+    created_at: nowIso,
+  });
+
+  const sponsorKey = referredUser.referred_by_user_id
+    ? normalizeUserIdKey(referredUser.referred_by_user_id)
+    : '';
+  const referrerUser = sponsorKey ? state.users.get(sponsorKey) || null : null;
+
+  const eligibility = isEligibleForFirstDepositCommission({
+    referredUser: updatedReferredUser,
+    referrerUser,
+    settings: state.settings,
+    existingApprovedDepositsForUser: priorApprovedCount,
+    existingCommissionsForUser: state.commissionsByReferredUser.has(userKey) ? 1 : 0,
+  });
+
+  if (!eligibility.eligible || !referrerUser) {
+    return { deposit: approvedDeposit, commissionAwarded: null };
+  }
+
+  const refCurBal = Number(referrerUser.wallet_balance || 0);
+  const refNextBal = refCurBal + eligibility.amount;
+  state.users.set(sponsorKey, {
+    ...referrerUser,
+    wallet_balance: refNextBal,
+  });
+
+  state.walletTransactions.push({
+    id: `wtx-ref-${userKey}`,
+    user_id: sponsorKey,
+    user_name: referrerUser.full_name,
+    user_phone: referrerUser.phone,
+    type: 'referral',
+    amount: eligibility.amount,
+    balance_before: refCurBal,
+    balance_after: refNextBal,
+    description: `Referral Commission: First deposit approved for ${referredUser.full_name || `FV-${userKey}`}`,
+    reference_id: `referral_comm:${userKey}`,
+    admin_email: params.adminEmail,
+    created_at: nowIso,
+  });
+
+  const commissionRecord: ReferralCommissionRecord = {
+    id: `comm-${userKey}`,
+    referrer_user_id: sponsorKey,
+    referrer_name: referrerUser.full_name || `User FV-${sponsorKey}`,
+    referrer_referral_id: referrerUser.referral_code || `FV-${sponsorKey}`,
+    referred_user_id: userKey,
+    referred_user_name: referredUser.full_name || `User FV-${userKey}`,
+    referred_user_code: referredUser.referral_code || `FV-${userKey}`,
+    deposit_id: tx.id,
+    first_approved_deposit_amount: Number(tx.amount),
+    commission_amount: eligibility.amount,
+    deposit_verification_status: 'approved',
+    commission_status: 'credited',
+    approved_by: params.adminEmail,
+    created_at: nowIso,
+  };
+  state.commissionsByReferredUser.set(userKey, commissionRecord);
+
+  return { deposit: approvedDeposit, commissionAwarded: commissionRecord };
+}
+
+export function computeReferralCommissionSummary(params: {
+  settings: ReferralCommissionSettings;
+  users: UserProfile[];
+  deposits: PaymentTransaction[];
+  commissions: ReferralCommissionRecord[];
+}): ReferralCommissionSummary {
+  const { settings, users, deposits, commissions } = params;
+  const userById = new Map(users.map(u => [normalizeUserIdKey(u.id), u]));
+
+  const credited = commissions.filter(c => c.commission_status === 'credited');
+  const totalCommissionPaid = credited.reduce((sum, c) => sum + Number(c.commission_amount || 0), 0);
+
+  const commissionByReferredKey = new Set(
+    commissions.map(c => normalizeUserIdKey(c.referred_user_id))
+  );
+  const approvedDepositUsers = new Set(
+    deposits
+      .filter(d => d.type === 'deposit' && d.status === 'approved')
+      .map(d => normalizeUserIdKey(d.user_id))
+  );
+  const pendingDepositUsers = new Set(
+    deposits
+      .filter(d => d.type === 'deposit' && d.status === 'pending')
+      .map(d => normalizeUserIdKey(d.user_id))
+  );
+
+  let pendingReferredUsers = 0;
+  let pendingDepositReviews = 0;
+
+  for (const user of users) {
+    const uKey = normalizeUserIdKey(user.id);
+    if (user.is_root_user || user.is_legacy_user || !user.referred_by_user_id) continue;
+    const sponsorKey = normalizeUserIdKey(user.referred_by_user_id);
+    if (!sponsorKey || sponsorKey === uKey) continue;
+    const sponsor = userById.get(sponsorKey);
+    if (!sponsor || !isUserAccountActive(sponsor) || sponsor.referral_status === 'disabled') continue;
+    if (commissionByReferredKey.has(uKey) || approvedDepositUsers.has(uKey)) continue;
+
+    pendingReferredUsers += 1;
+    if (pendingDepositUsers.has(uKey)) {
+      pendingDepositReviews += 1;
+    }
+  }
+
+  const totalPendingRewards =
+    settings.is_enabled && settings.commission_amount > 0
+      ? pendingReferredUsers * Number(settings.commission_amount)
+      : 0;
+
+  return {
+    is_enabled: settings.is_enabled,
+    commission_amount: Number(settings.commission_amount || 0),
+    updated_by: settings.updated_by || null,
+    updated_at: settings.updated_at || null,
+    total_commission_paid: totalCommissionPaid,
+    total_successful_rewards: credited.length,
+    pending_referred_users: pendingReferredUsers,
+    pending_deposit_reviews: pendingDepositReviews,
+    total_pending_rewards: totalPendingRewards,
+  };
+}
+
+export function buildUserReferralDashboardView(params: {
+  viewer: UserProfile;
+  users: UserProfile[];
+  deposits: PaymentTransaction[];
+  commissions: ReferralCommissionRecord[];
+  settings: ReferralCommissionSettings;
+}): UserReferralDashboardData {
+  const { viewer, users, deposits, commissions, settings } = params;
+  const viewerKey = normalizeUserIdKey(viewer.id);
+
+  const directReferred = users.filter(
+    u =>
+      !u.is_root_user &&
+      u.referred_by_user_id &&
+      normalizeUserIdKey(u.referred_by_user_id) === viewerKey
+  );
+
+  const commissionByReferredKey = new Map(
+    commissions
+      .filter(c => normalizeUserIdKey(c.referrer_user_id) === viewerKey)
+      .map(c => [normalizeUserIdKey(c.referred_user_id), c])
+  );
+
+  const approvedDepositUsers = new Set(
+    deposits
+      .filter(d => d.type === 'deposit' && d.status === 'approved')
+      .map(d => normalizeUserIdKey(d.user_id))
+  );
+  const pendingDepositUsers = new Set(
+    deposits
+      .filter(d => d.type === 'deposit' && d.status === 'pending')
+      .map(d => normalizeUserIdKey(d.user_id))
+  );
+
+  const canReferrerEarn =
+    isUserAccountActive(viewer) &&
+    viewer.referral_status !== 'disabled' &&
+    settings.is_enabled &&
+    settings.commission_amount > 0;
+
+  let pendingCount = 0;
+  let successfulCount = 0;
+  let totalEarned = 0;
+
+  const history: UserReferralDashboardHistoryItem[] = directReferred.map(child => {
+    const childKey = normalizeUserIdKey(child.id);
+    const comm = commissionByReferredKey.get(childKey);
+    const hasApproved = Boolean(comm) || approvedDepositUsers.has(childKey);
+    const hasPendingDeposit = !hasApproved && pendingDepositUsers.has(childKey);
+
+    if (comm && comm.commission_status === 'credited') {
+      successfulCount += 1;
+      totalEarned += Number(comm.commission_amount || 0);
+    } else if (!child.is_legacy_user && !hasApproved) {
+      pendingCount += 1;
+    }
+
+    return {
+      referred_user_name: child.full_name || 'FINVOYAGE Member',
+      referred_user_referral_id: child.referral_code || `FV-${childKey}`,
+      joined_at: child.created_at,
+      first_deposit_status: hasApproved
+        ? 'approved'
+        : hasPendingDeposit
+        ? 'pending_review'
+        : 'awaiting_deposit',
+      commission_amount:
+        comm && comm.commission_status === 'credited'
+          ? Number(comm.commission_amount)
+          : canReferrerEarn && !child.is_legacy_user && !hasApproved
+          ? Number(settings.commission_amount)
+          : 0,
+      commission_status:
+        comm && comm.commission_status === 'credited'
+          ? 'credited'
+          : comm && comm.commission_status === 'reversed'
+          ? 'reversed'
+          : hasApproved
+          ? 'not_eligible'
+          : !canReferrerEarn
+          ? 'disabled'
+          : 'pending',
+      commission_date: comm?.created_at || null,
+    };
+  });
+
+  history.sort((a, b) => {
+    const aTime = new Date(a.commission_date || a.joined_at).getTime();
+    const bTime = new Date(b.commission_date || b.joined_at).getTime();
+    return bTime - aTime;
+  });
+
+  return {
+    user_id: viewer.id,
+    full_name: viewer.full_name || 'FINVOYAGE Member',
+    my_referral_id: viewer.referral_code || `FV-${viewerKey}`,
+    referral_status: viewer.referral_status === 'disabled' ? 'disabled' : 'active',
+    commission_enabled: settings.is_enabled,
+    active_commission_amount: Number(settings.commission_amount || 0),
+    total_referred_users: directReferred.length,
+    pending_referred_users: pendingCount,
+    pending_referral_rewards: canReferrerEarn ? pendingCount * Number(settings.commission_amount) : 0,
+    successful_referral_rewards: successfulCount,
+    total_earned_commission: totalEarned,
+    history,
+  };
+}
