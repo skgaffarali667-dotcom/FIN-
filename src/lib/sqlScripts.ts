@@ -30,8 +30,8 @@ CREATE TABLE IF NOT EXISTS public.admin_users (
   id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
   identifier text NOT NULL UNIQUE,
   full_name text NOT NULL DEFAULT 'Administrator',
-  password_has text NOT NULL DEFAULT 'supabase_auth_managed',
-  role text NOT NULL DEFAULT 'admin' CHECK (role IN ('super_admin', 'admin')),
+  password_hash text NOT NULL DEFAULT 'supabase_auth_managed',
+  role text NOT NULL DEFAULT 'sub_admin' CHECK (role IN ('super_admin', 'sub_admin', 'admin')),
   permissions jsonb NOT NULL DEFAULT '{
     "dashboard": false,
     "users": false,
@@ -62,6 +62,29 @@ ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS created_by text;
 ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
 CREATE INDEX IF NOT EXISTS idx_admin_users_identifier_lower ON public.admin_users(lower(identifier));
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_admin_users_single_super_admin
+  ON public.admin_users ((1))
+  WHERE lower(trim(role)) = 'super_admin';
+
+DO $$
+DECLARE
+  v_con record;
+BEGIN
+  FOR v_con IN
+    SELECT c.conname
+    FROM pg_constraint c
+    WHERE c.conrelid = 'public.admin_users'::regclass
+      AND c.contype = 'c'
+      AND (c.conname = 'chk_admin_users_role_allowed' OR pg_get_constraintdef(c.oid) ~* '\yrole\y')
+  LOOP
+    EXECUTE format('ALTER TABLE public.admin_users DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+
+  ALTER TABLE public.admin_users
+    ADD CONSTRAINT chk_admin_users_role_allowed
+    CHECK (role IN ('super_admin', 'sub_admin', 'admin'));
+END
+$$;
 
 -- Admin Audit Trail table (Append-Only)
 CREATE TABLE IF NOT EXISTS public.admin_activity_logs (
@@ -203,7 +226,7 @@ AS $$
       FROM public.admin_users a
       WHERE lower(trim(a.id)) = lower(trim(auth.uid()::text))
         AND lower(trim(coalesce(a.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
-        AND lower(trim(coalesce(a.role, ''))) IN ('super_admin', 'admin')
+        AND lower(trim(coalesce(a.role, ''))) IN ('super_admin', 'sub_admin', 'admin')
         AND coalesce(a.is_active, true) = true
     )
   );
@@ -224,16 +247,19 @@ AS $$
     AND public.has_no_conflicting_admin_identity()
     AND (
       public.is_super_admin()
-      OR EXISTS (
-        SELECT 1
-        FROM public.admin_users a
-        WHERE lower(trim(a.id)) = lower(trim(auth.uid()::text))
-          AND lower(trim(coalesce(a.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
-          AND lower(trim(coalesce(a.role, ''))) IN ('super_admin', 'admin')
-          AND coalesce(a.is_active, true) = true
-          AND nullif(trim(coalesce(perm_key, '')), '') IS NOT NULL
-          AND jsonb_typeof(a.permissions -> perm_key) = 'boolean'
-          AND (a.permissions ->> perm_key)::boolean = true
+      OR (
+        nullif(trim(coalesce(perm_key, '')), '') IS NOT NULL
+        AND lower(trim(coalesce(perm_key, ''))) <> 'apk_management'
+        AND EXISTS (
+          SELECT 1
+          FROM public.admin_users a
+          WHERE lower(trim(a.id)) = lower(trim(auth.uid()::text))
+            AND lower(trim(coalesce(a.identifier, ''))) = lower(trim(coalesce(auth.jwt() ->> 'email', '')))
+            AND lower(trim(coalesce(a.role, ''))) IN ('sub_admin', 'admin')
+            AND coalesce(a.is_active, true) = true
+            AND jsonb_typeof(a.permissions -> perm_key) = 'boolean'
+            AND (a.permissions ->> perm_key)::boolean = true
+        )
       )
     )
   );
@@ -264,17 +290,86 @@ GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.has_admin_permission(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_finvoyage_admin() TO authenticated;
 
--- RLS on admin_users (least-privilege column grants, zero password_has exposure) & append-only admin_activity_logs
+-- Concurrency-safe trigger enforcing 1 Super Admin + max 10 Sub Admins + Super Admin protection
+CREATE OR REPLACE FUNCTION public.enforce_admin_users_security_invariants()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_subadmin_count bigint := 0;
+  v_super_count bigint := 0;
+  v_norm_role text;
+  v_old_role text;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('finvoyage_admin_users_write_lock')::bigint);
+
+  IF TG_OP = 'DELETE' THEN
+    v_old_role := lower(trim(coalesce(OLD.role, '')));
+    IF OLD.id = 'a2163b72-9f0a-4352-9472-b574858e500e' OR v_old_role = 'super_admin' THEN
+      RAISE EXCEPTION 'SUPER_ADMIN_PROTECTED: The existing Super Admin record cannot be deleted.';
+    END IF;
+    RETURN OLD;
+  END IF;
+
+  v_norm_role := lower(trim(coalesce(NEW.role, '')));
+  IF v_norm_role NOT IN ('super_admin', 'sub_admin', 'admin') THEN
+    RAISE EXCEPTION 'INVALID_ADMIN_ROLE: Role "%" is not allowed.', NEW.role;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF v_norm_role = 'super_admin' THEN
+      SELECT count(*) INTO v_super_count FROM public.admin_users WHERE lower(trim(coalesce(role, ''))) = 'super_admin';
+      IF v_super_count >= 1 THEN
+        RAISE EXCEPTION 'SUPER_ADMIN_SINGLETON: Exactly one Super Admin is permitted.';
+      END IF;
+    ELSE
+      NEW.permissions := jsonb_set(coalesce(NEW.permissions, '{}'::jsonb), '{apk_management}', 'false'::jsonb, true);
+      SELECT count(*) INTO v_subadmin_count FROM public.admin_users WHERE lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin');
+      IF v_subadmin_count >= 10 THEN
+        RAISE EXCEPTION 'SUB_ADMIN_LIMIT_EXCEEDED: Maximum 10 Sub Admin accounts are allowed.';
+      END IF;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    v_old_role := lower(trim(coalesce(OLD.role, '')));
+    IF OLD.id = 'a2163b72-9f0a-4352-9472-b574858e500e' OR v_old_role = 'super_admin' THEN
+      RAISE EXCEPTION 'SUPER_ADMIN_PROTECTED: The existing Super Admin record cannot be modified.';
+    END IF;
+    IF v_norm_role = 'super_admin' THEN
+      RAISE EXCEPTION 'SUPER_ADMIN_PROMOTION_BLOCKED: Promoting any Sub Admin to Super Admin is prohibited.';
+    END IF;
+    NEW.permissions := jsonb_set(coalesce(NEW.permissions, '{}'::jsonb), '{apk_management}', 'false'::jsonb, true);
+    NEW.updated_at := coalesce(NEW.updated_at, now());
+    RETURN NEW;
+  END IF;
+
+  RETURN NEW;
+END
+$$;
+
+REVOKE ALL ON FUNCTION public.enforce_admin_users_security_invariants() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS trg_admin_users_security_invariants ON public.admin_users;
+CREATE TRIGGER trg_admin_users_security_invariants
+  BEFORE INSERT OR UPDATE OR DELETE ON public.admin_users
+  FOR EACH ROW EXECUTE FUNCTION public.enforce_admin_users_security_invariants();
+
+-- RLS on admin_users (least-privilege column grants, zero password_hash exposure) & append-only admin_activity_logs
 ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_activity_logs ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.admin_users FROM PUBLIC, anon, authenticated;
-REVOKE ALL (password_has) ON TABLE public.admin_users FROM PUBLIC, anon, authenticated;
+REVOKE SELECT (password_hash), INSERT (password_hash), UPDATE (password_hash), REFERENCES (password_hash)
+  ON TABLE public.admin_users FROM PUBLIC, anon, authenticated;
 GRANT SELECT (id, identifier, full_name, role, permissions, is_active, created_by, created_at, updated_at) ON TABLE public.admin_users TO authenticated;
 GRANT UPDATE (full_name, role, permissions, is_active, updated_at) ON TABLE public.admin_users TO authenticated;
 GRANT DELETE ON TABLE public.admin_users TO authenticated;
 
 DROP POLICY IF EXISTS "Admins read own or all if super admin" ON public.admin_users;
 DROP POLICY IF EXISTS "Super admin manage all admins" ON public.admin_users;
+DROP POLICY IF EXISTS "Super admin insert sub admins" ON public.admin_users;
 DROP POLICY IF EXISTS "Super admin update admins" ON public.admin_users;
 DROP POLICY IF EXISTS "Super admin delete admins" ON public.admin_users;
 
@@ -294,24 +389,29 @@ CREATE POLICY "Admins read own or all if super admin"
     )
   );
 
+CREATE POLICY "Super admin insert sub admins"
+  ON public.admin_users
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    public.is_super_admin()
+    AND lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin')
+    AND id <> 'a2163b72-9f0a-4352-9472-b574858e500e'
+  );
+
 CREATE POLICY "Super admin update admins"
   ON public.admin_users
   FOR UPDATE
   TO authenticated
-  USING (public.is_super_admin())
+  USING (
+    public.is_super_admin()
+    AND id <> 'a2163b72-9f0a-4352-9472-b574858e500e'
+    AND lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin')
+  )
   WITH CHECK (
     public.is_super_admin()
-    AND lower(trim(coalesce(role, ''))) IN ('super_admin', 'admin')
-    AND (
-      (
-        lower(trim(id)) <> lower(trim(auth.uid()::text))
-        AND id <> 'a2163b72-9f0a-4352-9472-b574858e500e'
-      )
-      OR (
-        lower(trim(coalesce(role, ''))) = 'super_admin'
-        AND coalesce(is_active, false) = true
-      )
-    )
+    AND id <> 'a2163b72-9f0a-4352-9472-b574858e500e'
+    AND lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin')
   );
 
 CREATE POLICY "Super admin delete admins"
@@ -320,8 +420,9 @@ CREATE POLICY "Super admin delete admins"
   TO authenticated
   USING (
     public.is_super_admin()
+    AND id <> 'a2163b72-9f0a-4352-9472-b574858e500e'
     AND lower(trim(id)) <> lower(trim(auth.uid()::text))
-    AND lower(trim(coalesce(role, ''))) <> 'super_admin'
+    AND lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin')
   );
 
 DROP POLICY IF EXISTS "Admins insert activity logs" ON public.admin_activity_logs;

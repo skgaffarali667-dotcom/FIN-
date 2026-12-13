@@ -24,7 +24,8 @@ import {
   AdminRole,
   DEFAULT_SUBADMIN_PERMISSIONS,
   FeatureQueryResult,
-  FULL_ADMIN_PERMISSIONS,
+  MAX_SUB_ADMINS,
+  PROTECTED_SUPER_ADMIN_ID,
 } from '../../../types/finvoyage';
 import {
   createAdminAccount,
@@ -55,14 +56,14 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [newRole, setNewRole] = useState<AdminRole>('admin');
+  const [newRole, setNewRole] = useState<AdminRole>('sub_admin');
   const [newPerms, setNewPerms] = useState<AdminPermissions>({ ...DEFAULT_SUBADMIN_PERMISSIONS });
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Edit Permissions Modal
   const [editingAdmin, setEditingAdmin] = useState<AdminAccount | null>(null);
   const [editPerms, setEditPerms] = useState<AdminPermissions>({ ...DEFAULT_SUBADMIN_PERMISSIONS });
-  const [editRole, setEditRole] = useState<AdminRole>('admin');
+  const [editRole, setEditRole] = useState<AdminRole>('sub_admin');
   const [editName, setEditName] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -98,6 +99,10 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
   }, []);
 
   const admins = accountsResult?.data || [];
+  const superAdminCount = admins.filter(a => a.role === 'super_admin').length;
+  const subAdminCount = admins.filter(a => a.role !== 'super_admin').length;
+  const subAdminLimitReached = subAdminCount >= MAX_SUB_ADMINS;
+
   const filtered = admins.filter(a => {
     const q = searchTerm.toLowerCase();
     return (
@@ -109,23 +114,30 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (subAdminLimitReached) {
+      setFeedback({
+        type: 'error',
+        message: `Maximum ${MAX_SUB_ADMINS} Sub Admin accounts reached. Delete an unused Sub Admin before creating a new one.`,
+      });
+      return;
+    }
     setIsSubmitting(true);
     setFeedback(null);
     try {
       await createAdminAccount({
         email: newEmail,
         full_name: newName,
-        role: newRole,
-        permissions: newRole === 'super_admin' ? { ...FULL_ADMIN_PERMISSIONS } : newPerms,
+        role: 'sub_admin',
+        permissions: { ...newPerms, apk_management: false },
         initialPassword: newPassword || undefined,
       });
       setShowCreateModal(false);
       setNewName('');
       setNewEmail('');
       setNewPassword('');
-      setNewRole('admin');
+      setNewRole('sub_admin');
       setNewPerms({ ...DEFAULT_SUBADMIN_PERMISSIONS });
-      setFeedback({ type: 'success', message: `Admin account created successfully for ${newEmail}.` });
+      setFeedback({ type: 'success', message: `Sub Admin account created successfully for ${newEmail}.` });
       await loadAdmins();
     } catch (err: any) {
       setFeedback({ type: 'error', message: err.message || String(err) });
@@ -188,13 +200,21 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
   const handleSaveEditModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingAdmin) return;
+    if (editingAdmin.role === 'super_admin' || editingAdmin.id === PROTECTED_SUPER_ADMIN_ID) {
+      setFeedback({
+        type: 'error',
+        message: 'Security Guard: The single protected Super Admin account cannot be modified.',
+      });
+      setEditingAdmin(null);
+      return;
+    }
     setIsSubmitting(true);
     setFeedback(null);
     try {
       await updateAdminAccountPermissions(editingAdmin.id, {
         full_name: editName.trim(),
-        role: editRole,
-        permissions: editRole === 'super_admin' ? { ...FULL_ADMIN_PERMISSIONS } : editPerms,
+        role: editRole === 'admin' ? 'admin' : 'sub_admin',
+        permissions: { ...editPerms, apk_management: false },
       });
       setEditingAdmin(null);
       setFeedback({ type: 'success', message: `Updated permissions for ${editingAdmin.email}.` });
@@ -275,8 +295,23 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
             <h2 className="text-lg font-bold text-slate-900">Super Admin &amp; Sub-Admin Permissions Control</h2>
           </div>
           <p className="text-xs text-slate-500">
-            Create Admin accounts, enable or disable access anytime, and assign individual toggles for all {totalPermissionCount} portal modules.
+            Strictly 1 Super Admin (Protected) &bull; Up to {MAX_SUB_ADMINS} Sub Admins ({subAdminCount}/{MAX_SUB_ADMINS} used) &bull; Individual module switches ({totalPermissionCount} modules).
           </p>
+          <div className="flex flex-wrap items-center gap-2 mt-2">
+            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+              Super Admin: {superAdminCount}/1 (Locked &amp; Protected)
+            </span>
+            <span
+              className={`text-[11px] font-bold px-2.5 py-0.5 rounded border ${
+                subAdminLimitReached
+                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  : 'bg-slate-100 text-slate-700 border-slate-200'
+              }`}
+            >
+              Sub Admins: {subAdminCount}/{MAX_SUB_ADMINS}
+              {subAdminLimitReached ? ' (Limit Reached)' : ` (${MAX_SUB_ADMINS - subAdminCount} slots available)`}
+            </span>
+          </div>
         </div>
 
         <div className="flex items-center gap-3">
@@ -292,11 +327,17 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
           </div>
 
           <button
-            onClick={() => setShowCreateModal(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition-colors cursor-pointer shrink-0"
+            onClick={() => {
+              setNewRole('sub_admin');
+              setNewPerms({ ...DEFAULT_SUBADMIN_PERMISSIONS });
+              setShowCreateModal(true);
+            }}
+            disabled={subAdminLimitReached}
+            title={subAdminLimitReached ? `Maximum ${MAX_SUB_ADMINS} Sub Admin accounts allowed` : 'Create a delegated Sub Admin account'}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <UserPlus className="w-4 h-4" />
-            <span>Create Admin</span>
+            <span>{subAdminLimitReached ? 'Sub Admin Limit (10/10)' : 'Create Sub Admin'}</span>
           </button>
         </div>
       </div>
@@ -368,7 +409,7 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
       ) : (
         <div className="space-y-4">
           {filtered.map(admin => {
-            const isSuper = admin.role === 'super_admin';
+            const isSuper = admin.role === 'super_admin' || admin.id === PROTECTED_SUPER_ADMIN_ID;
             const enabledCount = ADMIN_PERMISSION_META.filter(m => admin.permissions[m.key]).length;
 
             return (
@@ -399,7 +440,7 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                               : 'bg-slate-100 text-slate-700'
                           }`}
                         >
-                          {isSuper ? 'Super Admin' : 'Admin'}
+                          {isSuper ? 'Super Admin' : 'Sub Admin'}
                         </span>
                         <span
                           className={`text-[10px] px-2 py-0.5 rounded font-bold ${
@@ -432,18 +473,25 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      onClick={() => {
-                        setEditingAdmin(admin);
-                        setEditName(admin.full_name);
-                        setEditRole(admin.role);
-                        setEditPerms({ ...admin.permissions });
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
-                    >
-                      <Sliders className="w-3.5 h-3.5" />
-                      <span>Edit Role &amp; Info</span>
-                    </button>
+                    {isSuper ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg">
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>Protected Single Super Admin</span>
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setEditingAdmin(admin);
+                          setEditName(admin.full_name);
+                          setEditRole(admin.role === 'admin' ? 'admin' : 'sub_admin');
+                          setEditPerms({ ...admin.permissions, apk_management: false });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                      >
+                        <Sliders className="w-3.5 h-3.5" />
+                        <span>Edit Sub Admin</span>
+                      </button>
+                    )}
 
                     {!isSuper && (
                       <button
@@ -611,40 +659,48 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                   <label className="block font-bold text-slate-800 mb-1">Role Level</label>
                   <select
                     value={newRole}
+                    disabled
                     onChange={e => setNewRole(e.target.value as AdminRole)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg text-slate-700 cursor-not-allowed"
                   >
-                    <option value="admin">Sub-Admin (Granular Permissions)</option>
-                    <option value="super_admin">Super Admin (Full Control)</option>
+                    <option value="sub_admin">Sub-Admin (Granular Permissions · Max 10)</option>
                   </select>
+                  <span className="text-[10px] text-slate-400 block mt-1">
+                    Exactly one Super Admin allowed. Remaining Sub-Admin slots: {Math.max(0, MAX_SUB_ADMINS - subAdminCount)}/{MAX_SUB_ADMINS}.
+                  </span>
                 </div>
               </div>
 
-              {newRole === 'admin' && (
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <label className="font-bold text-slate-800">
-                      Assign Module Permissions ({totalPermissionCount} Switches)
-                    </label>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setNewPerms({ ...FULL_ADMIN_PERMISSIONS })}
-                        className="text-blue-600 hover:underline font-semibold cursor-pointer"
-                      >
-                        Enable All
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setNewPerms({ ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false })
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="font-bold text-slate-800">
+                    Assign Module Permissions ({totalPermissionCount} Switches)
+                  </label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...DEFAULT_SUBADMIN_PERMISSIONS };
+                        for (const m of ADMIN_PERMISSION_META) {
+                          next[m.key] = m.key !== 'apk_management';
                         }
-                        className="text-slate-500 hover:underline font-semibold cursor-pointer"
-                      >
-                        Clear All
-                      </button>
-                    </div>
+                        setNewPerms(next);
+                      }}
+                      className="text-blue-600 hover:underline font-semibold cursor-pointer"
+                    >
+                      Enable All Sub-Admin Modules
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setNewPerms({ ...DEFAULT_SUBADMIN_PERMISSIONS, dashboard: false })
+                      }
+                      className="text-slate-500 hover:underline font-semibold cursor-pointer"
+                    >
+                      Clear All
+                    </button>
                   </div>
+                </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {ADMIN_PERMISSION_META.map(perm => {
                       const isLocked = perm.key === 'apk_management';
@@ -676,7 +732,6 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                     })}
                   </div>
                 </div>
-              )}
 
               <div className="pt-3 border-t border-slate-100 flex justify-end gap-2">
                 <button
@@ -733,17 +788,17 @@ export const AdminManagementSection: React.FC<AdminManagementSectionProps> = ({
                   <label className="block font-bold text-slate-800 mb-1">Role Level</label>
                   <select
                     value={editRole}
-                    disabled={editingAdmin.role === 'super_admin'}
+                    disabled
                     onChange={e => setEditRole(e.target.value as AdminRole)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 disabled:opacity-60 disabled:cursor-not-allowed"
+                    className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg text-slate-700 cursor-not-allowed"
                   >
-                    <option value="admin">Sub-Admin (Granular Permissions)</option>
-                    <option value="super_admin">Super Admin (Full Control)</option>
+                    <option value="sub_admin">Sub-Admin (Granular Permissions)</option>
+                    <option value="admin">Sub-Admin (Legacy Alias)</option>
                   </select>
                 </div>
               </div>
 
-              {editRole === 'admin' && (
+              {editRole !== 'super_admin' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {ADMIN_PERMISSION_META.map(perm => {
                     const isLocked = perm.key === 'apk_management';

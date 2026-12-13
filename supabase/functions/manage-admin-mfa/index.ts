@@ -268,7 +268,10 @@ Deno.serve(async (req: Request) => {
   const targetEmail = String(targetRow.identifier || '').toLowerCase().trim();
   const targetRole = String(targetRow.role || 'admin').toLowerCase();
 
-  if (targetRole === 'super_admin') {
+  if (
+    targetRole === 'super_admin' ||
+    String(targetRow.id || '').trim() === 'a2163b72-9f0a-4352-9472-b574858e500e'
+  ) {
     return jsonResponse(
       {
         error:

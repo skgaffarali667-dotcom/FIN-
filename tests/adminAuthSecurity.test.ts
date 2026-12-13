@@ -1537,28 +1537,31 @@ test('Scenario 20: Migration 11 enforces explicit least-privilege grants, operat
   assert.match(executableSql, /\(a\.user_id IS NOT NULL AND a\.user_id = auth\.uid\(\)\)/);
   assert.match(executableSql, /a\.user_id IS NULL\s+AND\s+\(/);
 
-  // 6. Frontend & Edge Function parity: no unsupported role strings in authService or Edge Functions
+  // 6. Frontend & Edge Function parity: reject un-underscored 'subadmin'/'superadmin' aliases while permitting valid 'sub_admin' alongside 'super_admin' and 'admin'
   const authServiceSrc = readProjectFile('src/lib/authService.ts');
   const validRolesMatch = authServiceSrc.match(/const\s+VALID_ADMIN_DB_ROLES\s*=\s*new\s+Set\(\[[\s\S]*?\]\);/);
   assert.ok(validRolesMatch);
-  assert.doesNotMatch(validRolesMatch[0], /\b(?:sub_admin|subadmin|superadmin)\b/i);
+  assert.doesNotMatch(validRolesMatch[0], /\b(?:subadmin|superadmin)\b/i);
+  assert.match(validRolesMatch[0], /'super_admin'/);
+  assert.match(validRolesMatch[0], /'sub_admin'/);
+  assert.match(validRolesMatch[0], /'admin'/);
   for (const fnFile of [
     'supabase/functions/create-admin-user/index.ts',
     'supabase/functions/manage-admin-mfa/index.ts',
     'supabase/functions/send-fcm-broadcast/index.ts',
   ]) {
     const fnSrc = readProjectFile(fnFile);
-    assert.doesNotMatch(fnSrc, /['"](?:sub_admin|subadmin|superadmin)['"]/i, `${fnFile} must not accept unsupported DB role aliases`);
+    assert.doesNotMatch(fnSrc, /['"](?:subadmin|superadmin)['"]/i, `${fnFile} must not accept unsupported DB role aliases`);
   }
 
-  // 7. Runtime verification: verifyUserAdminRole rejects unsupported 'sub_admin' DB role while accepting 'admin'
+  // 7. Runtime verification: verifyUserAdminRole rejects unknown role while accepting 'sub_admin' and 'admin' (without apk_management)
   const userId = 'eeeeeeee-1111-4eee-8eee-eeeeeeeeeeee';
-  let mockedDbRole = 'sub_admin';
+  let mockedDbRole = 'viewer';
   const cleanup = await setupMockSupabase(async (url) => {
     if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
       return {
         status: 200,
-        body: { definitions: { admin_users: { properties: { id: {}, user_id: {}, identifier: {}, role: {}, is_active: {}, permissions: {} } } } },
+        body: { definitions: { admin_users: { properties: { id: {}, identifier: {}, role: {}, is_active: {}, permissions: {} } } } },
       };
     }
     if (url.includes('/rest/v1/admin_users')) {
@@ -1567,12 +1570,11 @@ test('Scenario 20: Migration 11 enforces explicit least-privilege grants, operat
         body: [
           {
             id: userId,
-            user_id: userId,
             identifier: 'ops@finvoyage.xyz',
             full_name: 'Ops Admin',
             role: mockedDbRole,
             is_active: true,
-            permissions: { dashboard: true, bookings: true },
+            permissions: { dashboard: true, bookings: true, apk_management: true },
           },
         ],
       };
@@ -1590,42 +1592,55 @@ test('Scenario 20: Migration 11 enforces explicit least-privilege grants, operat
       user_metadata: {},
     } as any;
 
-    mockedDbRole = 'sub_admin';
+    mockedDbRole = 'subadmin';
     const rejected = await verifyUserAdminRole(mockUser);
     assert.equal(rejected.isAdmin, false);
     assert.equal(rejected.deniedCode, 'not_authorized');
 
+    mockedDbRole = 'sub_admin';
+    const acceptedSub = await verifyUserAdminRole(mockUser);
+    assert.equal(acceptedSub.isAdmin, true);
+    assert.equal(acceptedSub.role, 'sub_admin');
+    assert.equal(acceptedSub.permissions.apk_management, false);
+
     mockedDbRole = 'admin';
-    const accepted = await verifyUserAdminRole(mockUser);
-    assert.equal(accepted.isAdmin, true);
-    assert.equal(accepted.role, 'admin');
+    const acceptedLegacy = await verifyUserAdminRole(mockUser);
+    assert.equal(acceptedLegacy.isAdmin, true);
+    assert.equal(acceptedLegacy.role, 'admin');
+    assert.equal(acceptedLegacy.permissions.apk_management, false);
   } finally {
     await cleanup();
   }
 });
 
-test('Scenario 21: Live schema reconciliation (no user_id, password_has isolation, strict PK UUID linking, Edge Functions, and Migration 12 security)', async () => {
+test('Scenario 21: Live schema reconciliation (no user_id, confirmed password_hash isolation, sub_admin RBAC, concurrency triggers, Edge Functions, and Migration 12 security)', async () => {
   const mig12Src = readProjectFile('supabase/migrations/20261211_12_live_schema_admin_users_security.sql');
   const executableSql = mig12Src.replace(/--.*$/gm, '');
 
-  // 1. Live schema compatibility: zero ADD/DROP/RENAME COLUMN, zero user_id column assumptions, zero destructive data ops
+  // 1. Live schema compatibility: zero ADD/DROP/RENAME COLUMN, zero user_id/password_has column assumptions, zero destructive data ops, transaction-wrapped
   const sqlOutsideStrings = executableSql.replace(/'(?:''|[^'])*'/g, "''");
+  assert.match(executableSql, /^\s*BEGIN;/);
+  assert.match(executableSql, /\bCOMMIT;\s*$/);
   assert.doesNotMatch(executableSql, /\bALTER\s+TABLE\b[\s\S]*?\b(?:ADD|DROP|RENAME)\s+COLUMN\b/i);
   assert.doesNotMatch(sqlOutsideStrings, /\buser_id\b/i);
+  assert.doesNotMatch(executableSql, /\bpassword_has\b/i);
   assert.doesNotMatch(executableSql, /\bDROP\s+TABLE\b/i);
   assert.doesNotMatch(executableSql, /\bTRUNCATE\s+/i);
   assert.doesNotMatch(executableSql, /\bDELETE\s+FROM\s+public\./i);
 
-  // 2. Preserves Verified Super Admin preflight check & password_has column awareness
+  // 2. Preserves Verified Super Admin preflight check & confirmed 10 live columns (including password_hash)
   assert.match(executableSql, /a2163b72-9f0a-4352-9472-b574858e500e/);
   assert.match(executableSql, /skimraiali786@gmail\.com/);
-  assert.match(executableSql, /password_has/);
+  const preflightColsBlock = executableSql.match(/FROM\s+unnest\(ARRAY\[([\s\S]*?)\]\)\s+AS\s+req_col/i);
+  assert.ok(preflightColsBlock, 'Preflight required column list must exist');
+  assert.match(preflightColsBlock[1], /'password_hash'/);
+  assert.doesNotMatch(preflightColsBlock[1], /'password_has'/);
 
-  // 3. Revokes ALL table & column privileges from PUBLIC, anon, authenticated; grants column-level SELECT/UPDATE excluding password_has; zero INSERT
+  // 3. Valid PostgreSQL column-level revokes (REVOKE SELECT/INSERT/UPDATE/REFERENCES; never invalid REVOKE ALL (col)); excludes password_hash; zero client INSERT grant
   assert.match(executableSql, /REVOKE\s+ALL\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated;/i);
-  assert.match(executableSql, /REVOKE\s+ALL\s+\(password_has\)\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated;/i);
-  assert.match(executableSql, /REVOKE\s+ALL\s+\(%I\)\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated/i);
-  assert.match(executableSql, /FROM\s+information_schema\.column_privileges[\s\S]*?grantee\s*=\s*'authenticated'/i);
+  assert.doesNotMatch(executableSql, /REVOKE\s+ALL\s+\(/i, 'PostgreSQL rejects REVOKE ALL (column); use explicit SELECT/INSERT/UPDATE/REFERENCES');
+  assert.match(executableSql, /REVOKE\s+SELECT\s*\(%I\),\s*INSERT\s*\(%I\),\s*UPDATE\s*\(%I\),\s*REFERENCES\s*\(%I\)\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated/i);
+  assert.match(executableSql, /REVOKE\s+SELECT\s*\(password_hash\),\s*INSERT\s*\(password_hash\),\s*UPDATE\s*\(password_hash\),\s*REFERENCES\s*\(password_hash\)\s+ON\s+TABLE\s+public\.admin_users\s+FROM\s+PUBLIC,\s*anon,\s*authenticated;/i);
   assert.match(executableSql, /GRANT\s+SELECT\s*\([\s\S]*?\)\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
   assert.match(executableSql, /GRANT\s+UPDATE\s*\([\s\S]*?\)\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
   assert.match(executableSql, /GRANT\s+DELETE\s+ON\s+TABLE\s+public\.admin_users\s+TO\s+authenticated;/i);
@@ -1634,12 +1649,18 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
   assert.ok(selectGrantBlock);
   assert.doesNotMatch(selectGrantBlock[1], /\bpassword_has\b|\bpassword_hash\b/i);
 
-  // 4. Zero RLS recursion, fail-closed email verification, unknown policy gate before privilege edits, and table+column assertions
+  // 4. Zero RLS recursion, fail-closed email verification, unknown policy/trigger gate before privilege edits, 4 explicit policies, single super_admin index + max 10 sub_admin trigger
   const policyBlocks = executableSql.match(/CREATE\s+POLICY[\s\S]*?;/gi) || [];
-  assert.equal(policyBlocks.length, 3);
+  assert.equal(policyBlocks.length, 4);
   for (const pol of policyBlocks) {
     assert.doesNotMatch(pol, /\bFROM\s+(?:public\.)?admin_users\b/i, `Policy must not query admin_users directly (RLS recursion): ${pol}`);
   }
+  assert.match(executableSql, /CREATE\s+UNIQUE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+uidx_admin_users_single_super_admin/i);
+  assert.match(executableSql, /ADD\s+CONSTRAINT\s+chk_admin_users_role_allowed[\s\S]*?CHECK\s*\(role\s+IN\s+\('super_admin',\s*'sub_admin',\s*'admin'\)\)/i);
+  assert.match(executableSql, /pg_advisory_xact_lock\(/i);
+  assert.match(executableSql, /SUB_ADMIN_LIMIT_EXCEEDED/i);
+  assert.match(executableSql, /SUPER_ADMIN_SINGLETON/i);
+  assert.match(executableSql, /SUPER_ADMIN_PROTECTED/i);
   assert.match(executableSql, /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.has_no_conflicting_admin_identity\(\)[\s\S]*?SECURITY\s+DEFINER[\s\S]*?SET\s+search_path\s*=\s*public/i);
   assert.match(executableSql, /REVOKE\s+ALL\s+ON\s+FUNCTION\s+public\.has_no_conflicting_admin_identity\(\)\s+FROM\s+PUBLIC,\s*anon;/i);
   assert.match(executableSql, /GRANT\s+EXECUTE\s+ON\s+FUNCTION\s+public\.has_no_conflicting_admin_identity\(\)\s+TO\s+authenticated;/i);
@@ -1647,23 +1668,26 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
   assert.match(executableSql, /email_confirmed_at IS NOT NULL/);
   assert.doesNotMatch(executableSql, /user_metadata|email_verified/i, 'SQL verification must fail closed without trusting user_metadata.email_verified');
   assert.match(executableSql, /PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES:\s*Unknown existing RLS policy/i);
+  assert.match(executableSql, /PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES:\s*Unknown existing trigger/i);
   assert.ok(
     executableSql.indexOf('PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES') < executableSql.indexOf('REVOKE ALL ON TABLE public.admin_users'),
-    'Unknown policy check must stop BEFORE privilege modifications'
+    'Unknown policy/trigger check must stop BEFORE privilege modifications'
   );
   assert.doesNotMatch(executableSql, /DROP\s+POLICY\s+IF\s+EXISTS\s+"(?:Enable read access|Admin users read|Allow all|Public read)/i);
   assert.match(executableSql, /coalesce\(auth\.jwt\(\) ->> 'aal', ''\) = 'aal2'/);
   assert.match(executableSql, /lower\(trim\(a\.id\)\) = lower\(trim\(auth\.uid\(\)::text\)\)/);
   assert.doesNotMatch(executableSql, /app_metadata/i);
-  assert.doesNotMatch(executableSql, /CREATE\s+POLICY[\s\S]*?\bFOR\s+(?:ALL|INSERT)\b/i);
+  assert.doesNotMatch(executableSql, /CREATE\s+POLICY[\s\S]*?\bFOR\s+ALL\b/i);
+  assert.match(executableSql, /CREATE\s+POLICY\s+"Admins read own or all if super admin"[\s\S]*?FOR\s+SELECT/i);
+  assert.match(executableSql, /CREATE\s+POLICY\s+"Super admin insert sub admins"[\s\S]*?FOR\s+INSERT/i);
+  assert.match(executableSql, /CREATE\s+POLICY\s+"Super admin update admins"[\s\S]*?FOR\s+UPDATE/i);
+  assert.match(executableSql, /CREATE\s+POLICY\s+"Super admin delete admins"[\s\S]*?FOR\s+DELETE/i);
   assert.match(executableSql, /Super admin delete admins[\s\S]*?lower\(trim\(id\)\)\s*<>\s*lower\(trim\(auth\.uid\(\)::text\)\)/i);
   assert.match(executableSql, /Super admin update admins[\s\S]*?a2163b72-9f0a-4352-9472-b574858e500e/i);
   assert.match(executableSql, /jsonb_typeof\(a\.permissions -> perm_key\) = 'boolean'/i);
-  assert.match(executableSql, /PREFLIGHT ABORTED BEFORE PRIVILEGE CHANGES: Trigger\(s\) on public\.admin_users/i);
-  assert.match(executableSql, /SECURITY ASSERTION FAILED: Helper function\(s\) still reference nonexistent user_id/i);
-  assert.match(executableSql, /SECURITY ASSERTION FAILED: RLS policy\(ies\) on public\.admin_users still reference nonexistent user_id/i);
+  assert.match(executableSql, /SECURITY ASSERTION FAILED: Expected strictly 1 super_admin row/i);
   assert.match(executableSql, /SECURITY ASSERTION FAILED: PUBLIC or anon still holds column-level grants/);
-  assert.match(executableSql, /SECURITY ASSERTION FAILED: password_has column privilege still exposed/);
+  assert.match(executableSql, /SECURITY ASSERTION FAILED: password_hash or sensitive column privilege still exposed/);
   assert.match(executableSql, /SECURITY ASSERTION FAILED: authenticated holds unexpected column privilege/);
 
   const sqlScriptsSrc = readProjectFile('src/lib/sqlScripts.ts');
@@ -1672,16 +1696,18 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
     sqlScriptsSrc.indexOf('export const FINVOYAGE_RLS_POLICIES_SCRIPT')
   );
   assert.doesNotMatch(adminHelperBlock, /\buser_id\b/i, 'FINVOYAGE_ADMIN_HELPER_SQL must not reference nonexistent admin_users.user_id');
-  assert.doesNotMatch(adminHelperBlock, /\bpassword_hash\b/i, 'FINVOYAGE_ADMIN_HELPER_SQL must reference live password_has column on admin_users');
+  assert.doesNotMatch(adminHelperBlock, /\bpassword_has\b/i, 'FINVOYAGE_ADMIN_HELPER_SQL must reference live password_hash column on admin_users');
+  assert.match(adminHelperBlock, /\bpassword_hash\b/i);
   assert.match(adminHelperBlock, /lower\(trim\(id\)\)\s*=\s*lower\(trim\(auth\.uid\(\)::text\)\)/i);
 
-  // 5. Edge Functions reconciled with live schema (no user_id, password_has insert & redaction, no app_metadata bypass)
+  // 5. Edge Functions reconciled with live schema (no user_id, password_hash insert & redaction, sub_admin enforcement, no app_metadata bypass)
   const createFnSrc = readProjectFile('supabase/functions/create-admin-user/index.ts');
   const createFnCode = createFnSrc.replace(/\/\/.*$/gm, '');
   assert.doesNotMatch(createFnCode, /\buser_id\b/);
+  assert.doesNotMatch(createFnCode, /\bpassword_has\b/);
   assert.match(createFnSrc, /id:\s*authUserId/);
-  assert.match(createFnSrc, /password_has:\s*'supabase_auth_managed'/);
-  assert.match(createFnSrc, /password_has:\s*_p1/);
+  assert.match(createFnSrc, /password_hash:\s*'supabase_auth_managed'/);
+  assert.match(createFnSrc, /password_hash:\s*_pHash/);
   assert.doesNotMatch(createFnSrc, /app_metadata\?\.role\s*===\s*'super_admin'/);
 
   const mfaFnSrc = readProjectFile('supabase/functions/manage-admin-mfa/index.ts');
@@ -1692,9 +1718,9 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
   const fcmFnSrc = readProjectFile('supabase/functions/send-fcm-broadcast/index.ts');
   assert.doesNotMatch(fcmFnSrc, /app_metadata\?\.role\s*===\s*'super_admin'/);
 
-  // 6. Client projection & auth queries never request user_id or password_has
+  // 6. Client projection & auth queries never request user_id or password_hash
   const serviceSrc = readProjectFile('src/lib/finvoyageService.ts');
-  assert.match(serviceSrc, /'password_has'/);
+  assert.match(serviceSrc, /'password_hash'/);
   const authSrc = readProjectFile('src/lib/authService.ts');
   const verifyFnBody = authSrc.slice(
     authSrc.indexOf('export async function verifyUserAdminRole'),
@@ -1904,18 +1930,19 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
     assert.equal(superLogin.adminContext?.role, 'super_admin');
     assert.equal(superLogin.adminContext?.userId, verifiedSuperId);
 
-    // B. Admin CRUD fetch & update work with live columns and never select or leak password_has
+    // B. Admin CRUD fetch & update work with live columns and never select or leak password_hash
     const fetched = await fetchAdminAccounts();
     assert.equal(fetched.status, 'success');
     assert.equal(fetched.data[0].id, verifiedSuperId);
+    assert.equal((fetched.data[0] as any).password_hash, undefined);
     assert.equal((fetched.data[0] as any).password_has, undefined);
 
     await updateAdminAccountPermissions('sub-admin-1', {
-      role: 'admin',
+      role: 'sub_admin',
       permissions: { bookings: true } as any,
     });
     assert.ok(patchedAdminPayload);
-    assert.equal((patchedAdminPayload as any).role, 'admin');
+    assert.equal((patchedAdminPayload as any).role, 'sub_admin');
 
     // C. Email-only spoofed / conflicting UUID identity is denied
     await signOutAdmin();
@@ -1968,7 +1995,7 @@ test('Scenario 21: Live schema reconciliation (no user_id, password_has isolatio
   }
 });
 
-test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon/non-admin/unverified denied, password_has blocked, self-delete blocked, existing rows preserved)', () => {
+test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon/non-admin/unverified denied, password_hash blocked, self-delete & Super Admin overwrite blocked, existing rows preserved)', () => {
   type RoleType = 'anon' | 'authenticated';
   interface AuthUserRow {
     id: string;
@@ -1980,8 +2007,8 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
     id: string;
     identifier: string;
     full_name: string;
-    password_has: string;
-    role: 'super_admin' | 'admin';
+    password_hash: string;
+    role: 'super_admin' | 'sub_admin' | 'admin';
     permissions: Record<string, boolean>;
     is_active: boolean;
     created_by: string | null;
@@ -2006,7 +2033,7 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
       id: superAdminId,
       identifier: 'skimraiali786@gmail.com',
       full_name: 'Verified Super Admin',
-      password_has: 'bcrypt$super_secret_hash',
+      password_hash: 'bcrypt$super_secret_hash',
       role: 'super_admin',
       permissions: { dashboard: true },
       is_active: true,
@@ -2018,8 +2045,8 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
       id: subAdminId,
       identifier: 'ops@finvoyage.xyz',
       full_name: 'Ops Admin',
-      password_has: 'supabase_auth_managed',
-      role: 'admin',
+      password_hash: 'supabase_auth_managed',
+      role: 'sub_admin',
       permissions: { dashboard: true, bookings: true },
       is_active: true,
       created_by: 'skimraiali786@gmail.com',
@@ -2030,7 +2057,7 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
       id: unverifiedAdminId,
       identifier: 'unverified@finvoyage.xyz',
       full_name: 'Unverified Admin',
-      password_has: 'supabase_auth_managed',
+      password_hash: 'supabase_auth_managed',
       role: 'admin',
       permissions: { dashboard: true },
       is_active: true,
@@ -2145,16 +2172,11 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
     for (const row of adminRows) {
       if (row.id !== targetId) continue;
       if (!isSuperAdminSql(ctx)) continue;
+      if (row.id === superAdminId || row.role === 'super_admin') continue;
       const nextRole = String(patch.role ?? row.role).toLowerCase().trim();
-      const nextActive = patch.is_active !== undefined ? Boolean(patch.is_active) : row.is_active;
-      if (nextRole !== 'super_admin' && nextRole !== 'admin') continue;
-      const isSelfOrVerifiedSuper =
-        row.id.toLowerCase().trim() === (ctx.uid || '').toLowerCase().trim() ||
-        row.id === superAdminId;
-      if (isSelfOrVerifiedSuper && (nextRole !== 'super_admin' || !nextActive)) {
-        continue;
-      }
+      if (nextRole !== 'sub_admin' && nextRole !== 'admin') continue;
       Object.assign(row, patch);
+      if (row.permissions) row.permissions.apk_management = false;
       updated += 1;
     }
     return updated;
@@ -2170,8 +2192,9 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
     const row = adminRows[idx];
     const allowed =
       isSuperAdminSql(ctx) &&
+      row.id !== superAdminId &&
       row.id.toLowerCase().trim() !== uidNorm &&
-      row.role !== 'super_admin';
+      (row.role === 'sub_admin' || row.role === 'admin');
     if (!allowed) return 0;
     adminRows.splice(idx, 1);
     return 1;
@@ -2186,13 +2209,13 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
 
   // 1. Anonymous table and column access denied
   assert.throws(() => execSelect(anonCtx, ['id']), /42501: permission denied/);
-  assert.throws(() => execSelect(anonCtx, ['password_has']), /42501: permission denied/);
+  assert.throws(() => execSelect(anonCtx, ['password_hash']), /42501: permission denied/);
   assert.throws(() => execUpdate(anonCtx, subAdminId, { is_active: false }), /42501: permission denied/);
   assert.throws(() => execDelete(anonCtx, subAdminId), /42501: permission denied/);
 
-  // 2. password_has cannot be selected or updated even by AAL2 Super Admin
-  assert.throws(() => execSelect(superAal2Ctx, ['id', 'password_has']), /42501: permission denied for column "password_has"/);
-  assert.throws(() => execUpdate(superAal2Ctx, subAdminId, { password_has: 'tamper' }), /42501: permission denied for column "password_has"/);
+  // 2. password_hash cannot be selected or updated even by AAL2 Super Admin
+  assert.throws(() => execSelect(superAal2Ctx, ['id', 'password_hash']), /42501: permission denied for column "password_hash"/);
+  assert.throws(() => execUpdate(superAal2Ctx, subAdminId, { password_hash: 'tamper' }), /42501: permission denied for column "password_hash"/);
 
   // 3. Authenticated non-admin denied
   assert.deepEqual(execSelect(regularCtx, ['id', 'identifier', 'role']), []);
@@ -2212,10 +2235,11 @@ test('Scenario 22: Migration 12 RLS & Privilege Evaluation (zero recursion, anon
   const aal2Rows = execSelect(superAal2Ctx, ['id', 'identifier', 'role']);
   assert.equal(aal2Rows.length, 3);
 
-  // 6. Super Admin AAL2 can update sub-admin, CANNOT delete or deactivate/demote self or Verified Super Admin
+  // 6. Super Admin AAL2 can update sub-admin, CANNOT promote to super_admin, CANNOT update/deactivate/delete self or Verified Super Admin
+  assert.equal(execUpdate(superAal2Ctx, subAdminId, { full_name: 'Updated Ops Admin', role: 'super_admin' }), 0);
   assert.equal(execUpdate(superAal2Ctx, subAdminId, { full_name: 'Updated Ops Admin' }), 1);
   assert.equal(execUpdate(superAal2Ctx, superAdminId, { is_active: false }), 0);
-  assert.equal(execUpdate(superAal2Ctx, superAdminId, { role: 'admin' }), 0);
+  assert.equal(execUpdate(superAal2Ctx, superAdminId, { role: 'sub_admin' }), 0);
   assert.equal(execDelete(superAal2Ctx, superAdminId), 0);
   assert.ok(adminRows.some(r => r.id === superAdminId && r.identifier === 'skimraiali786@gmail.com' && r.role === 'super_admin' && r.is_active));
   assert.equal(adminRows.length, 3, 'All existing admin rows preserved');
@@ -2926,6 +2950,334 @@ test('Scenario 24: Auth session lifecycle hardening (valid session, missing sess
     await cleanup();
   }
 });
+
+test('Scenario 25: Single Super Admin, max 10 Sub Admins cap, concurrent creation rollback, privilege escalation blocks, UI/Service guards, and password_hash isolation', async () => {
+  const superAdminId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const superAdminEmail = 'skimraiali786@gmail.com';
+  const subAdminId = '55555555-5555-4555-8555-555555555555';
+
+  // 1. Structural guards across Edge Functions, services, types, and UI
+  const createFnSrc = readProjectFile('supabase/functions/create-admin-user/index.ts');
+  assert.match(createFnSrc, /const MAX_SUB_ADMINS = 10;/);
+  assert.match(createFnSrc, /rawRequestedRole !== 'sub_admin' && rawRequestedRole !== 'admin'/);
+  assert.match(createFnSrc, /403/);
+  assert.match(createFnSrc, /409/);
+  assert.match(createFnSrc, /SUB_ADMIN_LIMIT_EXCEEDED/);
+  assert.match(createFnSrc, /SUPER_ADMIN_SINGLETON/);
+  assert.match(createFnSrc, /rollbackAuthIfCreated/);
+
+  const mfaFnSrc = readProjectFile('supabase/functions/manage-admin-mfa/index.ts');
+  assert.match(mfaFnSrc, /a2163b72-9f0a-4352-9472-b574858e500e/);
+
+  const uiSrc = readProjectFile('src/components/admin/sections/AdminManagementSection.tsx');
+  assert.match(uiSrc, /Super Admin:\s*\{superAdminCount\}\/1/);
+  assert.match(uiSrc, /Sub Admins:\s*\{subAdminCount\}\/\{MAX_SUB_ADMINS\}/);
+  assert.match(uiSrc, /disabled=\{subAdminLimitReached\}/);
+  assert.match(uiSrc, /Protected Single Super Admin/);
+  assert.doesNotMatch(uiSrc, /<option value="super_admin">/);
+
+  // 2. Service-layer enforcement: 1 Super Admin only, max 10 Sub Admins, Super Admin immutable, Sub Admin cannot promote or modify Super Admin
+  const subAdminsState = Array.from({ length: 10 }, (_, idx) => ({
+    id: `66666666-6666-4666-8666-0000000000${String(idx + 1).padStart(2, '0')}`,
+    identifier: `sub${idx + 1}@finvoyage.xyz`,
+    full_name: `Sub Admin ${idx + 1}`,
+    role: 'sub_admin',
+    permissions: { dashboard: true, bookings: true, apk_management: false },
+    is_active: true,
+    created_by: superAdminEmail,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }));
+
+  const superJwt = createFakeJwt({ sub: superAdminId, email: superAdminEmail, aal: 'aal2' });
+  let patchAttempted = false;
+  let deleteAttempted = false;
+  let edgeCreateCalled = false;
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/auth/v1/token?grant_type=password')) {
+      return {
+        status: 200,
+        body: {
+          access_token: superJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'super-ref-25',
+          user: {
+            id: superAdminId,
+            email: superAdminEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Verified Super Admin' },
+            factors: [{ id: 'f1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          id: superAdminId,
+          email: superAdminEmail,
+          email_confirmed_at: '2026-01-01T00:00:00Z',
+          app_metadata: {},
+          user_metadata: { full_name: 'Verified Super Admin' },
+          factors: [{ id: 'f1', factor_type: 'totp', status: 'verified' }],
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return { status: 200, body: [{ id: 'f1', factor_type: 'totp', status: 'verified' }] };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      return { status: 204, body: {} };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          definitions: {
+            admin_users: {
+              properties: {
+                id: {},
+                identifier: {},
+                full_name: {},
+                role: {},
+                permissions: {},
+                is_active: {},
+                created_by: {},
+                created_at: {},
+                updated_at: {},
+              },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/functions/v1/create-admin-user')) {
+      edgeCreateCalled = true;
+      return { status: 409, body: { error: 'Maximum 10 Sub Admin accounts are allowed.', code: 'SUB_ADMIN_LIMIT_EXCEEDED' } };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'PATCH') {
+        patchAttempted = true;
+        return { status: 200, body: {} };
+      }
+      if (method === 'DELETE') {
+        deleteAttempted = true;
+        return { status: 204, body: {} };
+      }
+      if (url.includes(`id=eq.${subAdminId}`)) {
+        return {
+          status: 200,
+          body: {
+            id: subAdminId,
+            identifier: 'sub1@finvoyage.xyz',
+            full_name: 'Sub Admin 1',
+            role: 'sub_admin',
+            permissions: { dashboard: true, apk_management: false },
+            is_active: true,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: [
+          {
+            id: superAdminId,
+            identifier: superAdminEmail,
+            full_name: 'Verified Super Admin',
+            role: 'super_admin',
+            permissions: { dashboard: true, apk_management: true },
+            is_active: true,
+            created_by: null,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+          ...subAdminsState,
+        ],
+      };
+    }
+    return { status: 200, body: {} };
+  });
+
+  try {
+    const { signInAdmin, hasAdminPermission } = await import('../src/lib/authService');
+    const {
+      createAdminAccount,
+      updateAdminAccountPermissions,
+      resetSubAdminAccess,
+      deleteAdminAccount,
+      resetSubAdminMfa,
+    } = await import('../src/lib/finvoyageService');
+
+    // A. Super Admin login & full permission check remain intact
+    const loginRes = await signInAdmin(superAdminEmail, 'SuperPass#2026');
+    assert.equal(loginRes.success, true);
+    assert.equal(hasAdminPermission(loginRes.adminContext, 'apk_management'), true);
+
+    // B. Creating a 2nd Super Admin is blocked before any Edge Function call
+    await assert.rejects(
+      () =>
+        createAdminAccount({
+          email: 'secondsuper@finvoyage.xyz',
+          initialPassword: 'StrongPassword#2026',
+          full_name: 'Second Super',
+          role: 'super_admin',
+          permissions: { dashboard: true } as any,
+        }),
+      /Exactly one Super Admin/i
+    );
+    assert.equal(edgeCreateCalled, false);
+
+    // C. Creating an 11th Sub Admin is rejected by server-side Edge Function (409 SUB_ADMIN_LIMIT_EXCEEDED)
+    await assert.rejects(
+      () =>
+        createAdminAccount({
+          email: 'sub11@finvoyage.xyz',
+          initialPassword: 'StrongPassword#2026',
+          full_name: 'Sub Admin 11',
+          role: 'sub_admin',
+          permissions: { dashboard: true } as any,
+        }),
+      /Maximum 10 Sub Admin accounts/i
+    );
+    assert.equal(edgeCreateCalled, true);
+
+    // D. Existing Super Admin row cannot be edited, promoted/demoted, reset, or deleted via service helpers
+    await assert.rejects(
+      () =>
+        updateAdminAccountPermissions(superAdminId, {
+          role: 'sub_admin',
+          is_active: false,
+        }),
+      /protected and cannot be modified/i
+    );
+    await assert.rejects(() => resetSubAdminAccess(superAdminId, { sendPasswordResetEmail: false }), /cannot be reset/i);
+    await assert.rejects(() => deleteAdminAccount(superAdminId, superAdminEmail), /cannot be deleted/i);
+    await assert.rejects(() => resetSubAdminMfa(superAdminId, superAdminEmail), /Super Admin MFA cannot be reset/i);
+    assert.equal(patchAttempted, false);
+    assert.equal(deleteAttempted, false);
+
+    // E. Promoting any Sub Admin to super_admin is rejected at service layer
+    await assert.rejects(
+      () =>
+        updateAdminAccountPermissions(subAdminId, {
+          role: 'super_admin',
+        }),
+      /Promoting any Sub Admin to Super Admin is prohibited/i
+    );
+    assert.equal(patchAttempted, false);
+
+    // F. Sub Admin cannot access apk_management even if DB jsonb flag is tampered true
+    assert.equal(
+      hasAdminPermission(
+        {
+          userId: subAdminId,
+          email: 'sub1@finvoyage.xyz',
+          fullName: 'Sub Admin 1',
+          role: 'sub_admin',
+          roleSource: 'admin_users',
+          permissions: { dashboard: true, apk_management: true } as any,
+          isActive: true,
+          aal: 'aal2',
+          sessionExpiresAt: Date.now() + 3600_000,
+        },
+        'apk_management'
+      ),
+      false
+    );
+  } finally {
+    await cleanup();
+  }
+
+  // 3. Concurrency race simulation for DB trigger + Edge Function rollback at 9 Sub Admins
+  const dbRows: Array<{ id: string; identifier: string; role: string; password_hash: string; permissions: Record<string, boolean> }> = [
+    { id: superAdminId, identifier: superAdminEmail, role: 'super_admin', password_hash: 'bcrypt$locked', permissions: { dashboard: true } },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      id: `sub-${i + 1}`,
+      identifier: `sub${i + 1}@finvoyage.xyz`,
+      role: 'sub_admin',
+      password_hash: 'supabase_auth_managed',
+      permissions: { dashboard: true, apk_management: false },
+    })),
+  ];
+  const authUsers = new Set<string>(dbRows.map(r => r.id));
+
+  let lockChain: Promise<void> = Promise.resolve();
+  const withAdvisoryLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = lockChain;
+    let release!: () => void;
+    lockChain = new Promise<void>(res => {
+      release = res;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const simulateEdgeCreateSubAdmin = async (email: string, authId: string, requestedRole: 'super_admin' | 'sub_admin') => {
+    if (requestedRole === 'super_admin') {
+      return { status: 403, rolledBackAuth: false, code: 'SUPER_ADMIN_FORBIDDEN' };
+    }
+    const preCheckCount = dbRows.filter(r => r.role === 'sub_admin' || r.role === 'admin').length;
+    if (preCheckCount >= 10) {
+      return { status: 409, rolledBackAuth: false, code: 'SUB_ADMIN_LIMIT_EXCEEDED' };
+    }
+
+    // Create Auth user before DB insert (two concurrent calls can both pass preCheckCount === 9)
+    authUsers.add(authId);
+
+    try {
+      const inserted = await withAdvisoryLock(async () => {
+        const lockedCount = dbRows.filter(r => r.role === 'sub_admin' || r.role === 'admin').length;
+        if (lockedCount >= 10) {
+          throw new Error('SUB_ADMIN_LIMIT_EXCEEDED: Maximum 10 Sub Admin accounts are allowed.');
+        }
+        const newRow = {
+          id: authId,
+          identifier: email,
+          role: 'sub_admin',
+          password_hash: 'supabase_auth_managed',
+          permissions: { dashboard: true, apk_management: false },
+        };
+        dbRows.push(newRow);
+        const { password_hash: _ph, ...safe } = newRow;
+        return safe;
+      });
+      return { status: 201, rolledBackAuth: false, admin: inserted };
+    } catch (err: any) {
+      if (String(err?.message || '').includes('SUB_ADMIN_LIMIT_EXCEEDED')) {
+        authUsers.delete(authId); // rollback orphaned Auth user
+        return { status: 409, rolledBackAuth: true, code: 'SUB_ADMIN_LIMIT_EXCEEDED' };
+      }
+      throw err;
+    }
+  };
+
+  // Race two concurrent creates at 9 Sub Admins -> 10th succeeds, 11th fails + rolls back Auth user
+  const [raceA, raceB, superAttempt] = await Promise.all([
+    simulateEdgeCreateSubAdmin('sub10@finvoyage.xyz', 'sub-10', 'sub_admin'),
+    simulateEdgeCreateSubAdmin('sub11@finvoyage.xyz', 'sub-11', 'sub_admin'),
+    simulateEdgeCreateSubAdmin('second-super@finvoyage.xyz', 'super-2', 'super_admin'),
+  ]);
+
+  assert.equal(superAttempt.status, 403);
+  assert.deepEqual([raceA.status, raceB.status].sort(), [201, 409]);
+  const failedRace = raceA.status === 409 ? raceA : raceB;
+  const succeededRace = raceA.status === 201 ? raceA : raceB;
+  assert.equal(failedRace.rolledBackAuth, true, '11th concurrent request must delete its newly created Auth user');
+  assert.equal((succeededRace.admin as any).password_hash, undefined, 'Edge response must never expose password_hash');
+  assert.equal(dbRows.filter(r => r.role === 'super_admin').length, 1);
+  assert.equal(dbRows.filter(r => r.role === 'sub_admin').length, 10);
+  assert.equal(authUsers.size, 11, 'Total auth users must stay 1 Super Admin + 10 Sub Admins with zero orphans');
+});
+
 
 
 

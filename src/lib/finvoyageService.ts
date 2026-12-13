@@ -28,6 +28,7 @@ import {
   PaymentQrSettings,
   PaymentStatus,
   PaymentTransaction,
+  PROTECTED_SUPER_ADMIN_ID,
   ReferralRecord,
   SchemaRequirementCheck,
   SeatBooking,
@@ -720,8 +721,13 @@ export async function fetchAdminAccounts(): Promise<FeatureQueryResult<AdminAcco
   }
 
   const res = await queryExactTable<AdminAccount>('admin_users', (row: any) => {
+    const rawRole = String(row.role || 'sub_admin').toLowerCase().trim();
     const role: AdminRole =
-      String(row.role || 'admin').toLowerCase() === 'super_admin' ? 'super_admin' : 'admin';
+      rawRole === 'super_admin'
+        ? 'super_admin'
+        : rawRole === 'sub_admin'
+          ? 'sub_admin'
+          : 'admin';
     const resolvedEmail = String(row.identifier || '');
     return {
       id: String(row.id),
@@ -778,14 +784,21 @@ export async function createAdminAccount(params: {
     throw new Error('Initial password must be at least 8 characters long.');
   }
 
-  const normalizedPerms =
-    params.role === 'super_admin' ? { ...FULL_ADMIN_PERMISSIONS } : params.permissions;
+  const rawRequestedRole = String(params.role || 'sub_admin').toLowerCase().trim();
+  if (rawRequestedRole === 'super_admin') {
+    throw new Error(
+      'Security Guard: Exactly one Super Admin is permitted. Creating a second Super Admin is prohibited.'
+    );
+  }
+
+  const targetRole: AdminRole = 'sub_admin';
+  const normalizedPerms = normalizePermissions(params.permissions, targetRole);
 
   const { data: fnData, error: fnErr } = await supabase.functions.invoke('create-admin-user', {
     body: {
       email: cleanEmail,
       full_name: params.full_name.trim() || cleanEmail.split('@')[0],
-      role: params.role,
+      role: targetRole,
       permissions: normalizedPerms,
       initial_password: trimmedPassword || undefined,
     },
@@ -809,12 +822,12 @@ export async function createAdminAccount(params: {
 
     const finalMsg = isNotDeployed
       ? 'Server-side Edge Function "create-admin-user" is not deployed or unreachable. Deploy supabase/functions/create-admin-user first (direct client signUp/insert is disabled for security).'
-      : rawMsg || 'Failed to provision admin account via create-admin-user Edge Function.';
+      : rawMsg || 'Failed to provision Sub Admin account via create-admin-user Edge Function.';
 
     await logAdminActivity({
       action: 'create_admin',
       module: 'admin_management',
-      details: `Failed creating admin ${cleanEmail}`,
+      details: `Failed creating Sub Admin ${cleanEmail}`,
       result: 'error',
       errorMessage: finalMsg,
     });
@@ -827,17 +840,22 @@ export async function createAdminAccount(params: {
     action: 'create_admin',
     module: 'admin_management',
     targetId: String(created.id),
-    details: `Provisioned ${params.role} account for ${cleanEmail} via create-admin-user Edge Function`,
+    details: `Provisioned ${targetRole} account for ${cleanEmail} via create-admin-user Edge Function`,
     afterData: {
       identifier: cleanEmail,
-      role: params.role,
+      role: targetRole,
       permissions: normalizedPerms,
       auth_created: Boolean(fnData.auth_created),
     },
   });
 
+  const rawCreatedRole = String(created.role || 'sub_admin').toLowerCase().trim();
   const role: AdminRole =
-    String(created.role || 'admin').toLowerCase() === 'super_admin' ? 'super_admin' : 'admin';
+    rawCreatedRole === 'super_admin'
+      ? 'super_admin'
+      : rawCreatedRole === 'sub_admin'
+        ? 'sub_admin'
+        : 'admin';
 
   return {
     id: String(created.id),
@@ -862,10 +880,22 @@ export async function updateAdminAccountPermissions(
     is_active?: boolean;
   }
 ): Promise<void> {
-  const caller = requireSuperAdmin();
+  requireSuperAdmin();
   assertOnline('Updating admin permissions');
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
+
+  if (adminId === PROTECTED_SUPER_ADMIN_ID) {
+    throw new Error(
+      'Security Guard: The existing Super Admin record is protected and cannot be modified.'
+    );
+  }
+
+  if (updates.role && String(updates.role).toLowerCase().trim() === 'super_admin') {
+    throw new Error(
+      'Security Guard: Promoting any Sub Admin to Super Admin is prohibited (exactly one Super Admin allowed).'
+    );
+  }
 
   const adminInfo = await getExposedTableInfo('admin_users');
   const adminSafeSelect = buildSafeSelectClause('admin_users', adminInfo.columns);
@@ -878,43 +908,26 @@ export async function updateAdminAccountPermissions(
 
   const beforeIdentifier = beforeRow ? String(beforeRow.identifier || beforeRow.email || '') : '';
 
-  if (beforeRow) {
-    const targetIsProtectedSuper = beforeRow.role === 'super_admin';
-    if (targetIsProtectedSuper) {
-      if (updates.role && updates.role !== 'super_admin') {
-        throw new Error(
-          'Security Guard: Super Admin ownership cannot be downgraded to Sub-Admin.'
-        );
-      }
-      if (updates.is_active === false) {
-        throw new Error(
-          'Security Guard: Active Super Admin accounts cannot be deactivated here.'
-        );
-      }
-      if (
-        beforeIdentifier &&
-        beforeIdentifier.toLowerCase() === caller.email.toLowerCase() &&
-        updates.role &&
-        updates.role !== 'super_admin'
-      ) {
-        throw new Error('Security Guard: You cannot downgrade your own Super Admin role.');
-      }
-    }
+  if (
+    beforeRow &&
+    (String(beforeRow.role || '').toLowerCase().trim() === 'super_admin' ||
+      String(beforeRow.id || '').trim() === PROTECTED_SUPER_ADMIN_ID)
+  ) {
+    throw new Error(
+      'Security Guard: The existing Super Admin record is protected and cannot be modified.'
+    );
   }
 
   const rawPayload: Record<string, any> = {
     updated_at: new Date().toISOString(),
   };
   if (updates.full_name !== undefined) rawPayload.full_name = updates.full_name;
-  if (updates.role !== undefined) rawPayload.role = updates.role;
+  if (updates.role !== undefined) {
+    rawPayload.role = updates.role === 'admin' ? 'admin' : 'sub_admin';
+  }
   if (updates.is_active !== undefined) rawPayload.is_active = updates.is_active;
   if (updates.permissions !== undefined) {
-    const effectiveRole: AdminRole =
-      updates.role ||
-      (beforeRow && String(beforeRow.role || '').toLowerCase() === 'super_admin'
-        ? 'super_admin'
-        : 'admin');
-    rawPayload.permissions = normalizePermissions(updates.permissions, effectiveRole);
+    rawPayload.permissions = normalizePermissions(updates.permissions, 'sub_admin');
   }
 
   const { filtered } = await filterPayloadToExistingColumns('admin_users', rawPayload);
@@ -924,14 +937,14 @@ export async function updateAdminAccountPermissions(
   }
 
   const safeBeforeRow = beforeRow
-    ? (({ password_has: _p1, password_hash: _p2, ...rest }) => rest)(beforeRow)
+    ? (({ password_hash: _pHash, password_has: _pLegacy, ...rest }) => rest)(beforeRow)
     : null;
 
   await logAdminActivity({
     action: 'update_admin_permissions',
     module: 'admin_management',
     targetId: adminId,
-    details: `Updated admin configuration for ${beforeIdentifier || adminId} (${Object.keys(updates).join(', ')})`,
+    details: `Updated Sub Admin configuration for ${beforeIdentifier || adminId} (${Object.keys(updates).join(', ')})`,
     beforeData: safeBeforeRow,
     afterData: filtered,
   });
@@ -946,6 +959,9 @@ export async function resetSubAdminAccess(
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
 
+  if (adminId === PROTECTED_SUPER_ADMIN_ID) {
+    throw new Error('Security Guard: Super Admin accounts cannot be reset via Sub-Admin reset.');
+  }
   const adminInfo = await getExposedTableInfo('admin_users');
   const adminSafeSelect = buildSafeSelectClause('admin_users', adminInfo.columns);
   const { data: beforeRaw, error: fetchErr } = await supabase
@@ -960,7 +976,7 @@ export async function resetSubAdminAccess(
   if (fetchErr || !beforeRow) {
     throw new Error(fetchErr?.message || 'Sub-Admin account not found.');
   }
-  if (beforeRow.role === 'super_admin') {
+  if (beforeRow.role === 'super_admin' || beforeRow.id === PROTECTED_SUPER_ADMIN_ID) {
     throw new Error('Security Guard: Super Admin accounts cannot be reset via Sub-Admin reset.');
   }
 
@@ -1018,8 +1034,8 @@ export async function resetSubAdminAccess(
 export async function deleteAdminAccount(adminId: string, email: string): Promise<void> {
   const ctx = requireSuperAdmin();
   assertOnline('Removing admin accounts');
-  if (email.toLowerCase() === ctx.email.toLowerCase()) {
-    throw new Error('Safety rule: You cannot delete your own active Super Admin account.');
+  if (adminId === PROTECTED_SUPER_ADMIN_ID || email.toLowerCase() === ctx.email.toLowerCase()) {
+    throw new Error('Safety rule: The protected Super Admin account cannot be deleted.');
   }
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
@@ -1034,7 +1050,7 @@ export async function deleteAdminAccount(adminId: string, email: string): Promis
   const row = (rawRow as unknown as Record<string, any> | null) || null;
 
   const targetEmail = String(row?.identifier || row?.email || email || '');
-  if (row?.role === 'super_admin') {
+  if (row?.role === 'super_admin' || row?.id === PROTECTED_SUPER_ADMIN_ID) {
     throw new Error('Safety rule: Super Admin accounts cannot be deleted.');
   }
 
@@ -1047,7 +1063,7 @@ export async function deleteAdminAccount(adminId: string, email: string): Promis
     action: 'delete_admin',
     module: 'admin_management',
     targetId: adminId,
-    details: `Removed admin account ${targetEmail}`,
+    details: `Removed Sub Admin account ${targetEmail}`,
     beforeData: { identifier: targetEmail, id: adminId },
   });
 }
@@ -1115,6 +1131,9 @@ export async function resetSubAdminMfa(
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
 
+  if (adminId === PROTECTED_SUPER_ADMIN_ID) {
+    throw new Error('Security Guard: Super Admin MFA cannot be reset via Sub-Admin MFA reset.');
+  }
   const adminInfo = await getExposedTableInfo('admin_users');
   const adminSafeSelect = buildSafeSelectClause('admin_users', adminInfo.columns);
   const { data: rawRow } = await supabase
@@ -1123,7 +1142,7 @@ export async function resetSubAdminMfa(
     .eq('id', adminId)
     .maybeSingle();
   const row = (rawRow as unknown as Record<string, any> | null) || null;
-  if (row && String(row.role || '').toLowerCase() === 'super_admin') {
+  if (row && (String(row.role || '').toLowerCase() === 'super_admin' || row.id === PROTECTED_SUPER_ADMIN_ID)) {
     throw new Error('Security Guard: Super Admin MFA cannot be reset via Sub-Admin MFA reset.');
   }
 

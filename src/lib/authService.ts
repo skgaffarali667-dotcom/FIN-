@@ -184,7 +184,7 @@ export function normalizePermissions(
     referrals: Boolean(source.referrals),
     support: Boolean(source.support),
     reports: Boolean(source.reports),
-    apk_management: Boolean(source.apk_management),
+    apk_management: false,
     settings: Boolean(source.settings),
     sql_management: Boolean(source.sql_management),
   };
@@ -233,6 +233,7 @@ export function hasAdminPermission(
   if (context.aal !== 'aal2') return false;
   if (Date.now() >= context.sessionExpiresAt) return false;
   if (context.role === 'super_admin') return true;
+  if (permission === 'apk_management') return false;
   return Boolean(context.permissions?.[permission]);
 }
 
@@ -305,6 +306,7 @@ export async function requireAuthenticatedAdminAal2(): Promise<{
 
 const VALID_ADMIN_DB_ROLES = new Set([
   'super_admin',
+  'sub_admin',
   'admin',
 ]);
 
@@ -518,7 +520,12 @@ export async function verifyUserAdminRole(user: User): Promise<{
             };
           }
 
-          const role: AdminRole = rawRole === 'super_admin' ? 'super_admin' : 'admin';
+          const role: AdminRole =
+            rawRole === 'super_admin'
+              ? 'super_admin'
+              : rawRole === 'sub_admin'
+                ? 'sub_admin'
+                : 'admin';
 
           return {
             isAdmin: true,

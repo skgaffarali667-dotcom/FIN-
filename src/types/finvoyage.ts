@@ -18,8 +18,10 @@ export type AdminPermissionKey =
 
 export type AdminPermissions = Record<AdminPermissionKey, boolean>;
 
-export type AdminRole = 'super_admin' | 'admin';
+export type AdminRole = 'super_admin' | 'sub_admin' | 'admin';
 
+export const MAX_SUB_ADMINS = 10;
+export const PROTECTED_SUPER_ADMIN_ID = 'a2163b72-9f0a-4352-9472-b574858e500e';
 export const VERIFIED_MERCHANT_UPI_ID = 'Q164166564@ybl';
 
 export const ADMIN_PERMISSION_META: {

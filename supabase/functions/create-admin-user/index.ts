@@ -12,6 +12,10 @@ const DEFAULT_ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:3000',
 ]);
 
+const PROTECTED_SUPER_ADMIN_ID = 'a2163b72-9f0a-4352-9472-b574858e500e';
+const PROTECTED_SUPER_ADMIN_EMAIL = 'skimraiali786@gmail.com';
+const MAX_SUB_ADMINS = 10;
+
 function buildCorsHeaders(req: Request): Record<string, string> {
   const origin = (req.headers.get('Origin') || '').trim();
   const extraOrigins = (Deno.env.get('ADMIN_ALLOWED_ORIGINS') || '')
@@ -49,10 +53,6 @@ const PERMISSION_KEYS = [
   'settings',
   'sql_management',
 ] as const;
-
-const FULL_PERMISSIONS: Record<string, boolean> = Object.fromEntries(
-  PERMISSION_KEYS.map((key) => [key, true])
-);
 
 function buildExplicitSubAdminPermissions(
   raw?: Record<string, unknown>
@@ -151,7 +151,7 @@ Deno.serve(async (req: Request) => {
   const verifiedAal = aalCheck?.currentLevel || jwtAal;
   if (verifiedAal !== 'aal2') {
     return jsonResponse(
-      { error: 'Forbidden: AAL2 Authenticator verification is required to create admin accounts.' },
+      { error: 'Forbidden: AAL2 Authenticator verification is required to create Sub Admin accounts.' },
       403
     );
   }
@@ -169,7 +169,7 @@ Deno.serve(async (req: Request) => {
 
   const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
-  // Verify caller is an active Super Admin strictly linked by id = auth.uid() (no email-only or app_metadata bypass)
+  // Verify caller is the active single Super Admin strictly linked by id = auth.uid()
   let isSuperAdmin = false;
   let explicitlyDisabled = false;
 
@@ -185,7 +185,7 @@ Deno.serve(async (req: Request) => {
       explicitlyDisabled = true;
     } else if (
       rowIdentifier === callerEmail &&
-      String(callerAdminRow.role || '').toLowerCase() === 'super_admin'
+      String(callerAdminRow.role || '').toLowerCase().trim() === 'super_admin'
     ) {
       isSuperAdmin = true;
     }
@@ -193,7 +193,7 @@ Deno.serve(async (req: Request) => {
 
   if (!isSuperAdmin || explicitlyDisabled) {
     return jsonResponse(
-      { error: 'Forbidden: Only active verified Super Admins can provision admin accounts.' },
+      { error: 'Forbidden: Only the active verified Super Admin can provision Sub Admin accounts.' },
       403
     );
   }
@@ -212,22 +212,74 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
   }
 
+  const rawRequestedRole = String(payload.role || 'sub_admin').trim().toLowerCase();
+  if (rawRequestedRole === 'super_admin') {
+    return jsonResponse(
+      {
+        error: 'Forbidden: Exactly one Super Admin is permitted. Creating a second Super Admin is prohibited.',
+        code: 'SUPER_ADMIN_SINGLETON',
+      },
+      403
+    );
+  }
+  if (rawRequestedRole !== 'sub_admin' && rawRequestedRole !== 'admin') {
+    return jsonResponse(
+      { error: `Invalid role "${rawRequestedRole}". Only sub_admin accounts can be provisioned.` },
+      400
+    );
+  }
+
+  // Canonical DB role for all new delegated admins
+  const canonicalRole = 'sub_admin';
+
   const cleanEmail = String(payload.email || '').trim().toLowerCase();
-  const fullName = String(payload.full_name || cleanEmail.split('@')[0] || 'Administrator').trim();
-  const requestedRole =
-    String(payload.role || 'admin').toLowerCase() === 'super_admin' ? 'super_admin' : 'admin';
+  const fullName = String(payload.full_name || cleanEmail.split('@')[0] || 'Sub Administrator').trim();
   const initialPassword =
     typeof payload.initial_password === 'string' ? payload.initial_password.trim() : '';
 
   if (!cleanEmail || !cleanEmail.includes('@')) {
-    return jsonResponse({ error: 'Valid admin email address is required.' }, 400);
+    return jsonResponse({ error: 'Valid Sub Admin email address is required.' }, 400);
+  }
+
+  if (cleanEmail === PROTECTED_SUPER_ADMIN_EMAIL) {
+    return jsonResponse(
+      { error: 'Conflict: Existing Super Admin email cannot be reused for Sub Admin creation.' },
+      409
+    );
   }
 
   if (initialPassword && initialPassword.length < 8) {
     return jsonResponse({ error: 'Initial password must be at least 8 characters.' }, 400);
   }
 
-  // 1. Check public.admin_users BEFORE creating or mutating any Supabase Auth user
+  // 1. Check existing Super Admin integrity and Sub-Admin count cap (10 max)
+  //    BEFORE creating or mutating any Supabase Auth user.
+  //    PostgreSQL BEFORE INSERT trigger with pg_advisory_xact_lock guarantees atomic
+  //    concurrency safety across parallel calls; if a concurrent request hits 10 first,
+  //    the newly created Auth user below is immediately rolled back.
+  const { count: currentSubAdminCount, error: countErr } = await serviceClient
+    .from('admin_users')
+    .select('id', { count: 'exact', head: true })
+    .in('role', ['sub_admin', 'admin']);
+
+  if (countErr) {
+    return jsonResponse(
+      { error: `Failed checking Sub Admin capacity: ${countErr.message}` },
+      500
+    );
+  }
+
+  if ((currentSubAdminCount ?? 0) >= MAX_SUB_ADMINS) {
+    return jsonResponse(
+      {
+        error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} Sub Admin accounts are allowed.`,
+        code: 'SUB_ADMIN_LIMIT_EXCEEDED',
+      },
+      409
+    );
+  }
+
+  // 2. Check public.admin_users for duplicate identifier BEFORE Auth mutation
   const { data: existingAdmin, error: existingAdminErr } = await serviceClient
     .from('admin_users')
     .select('id, role')
@@ -248,7 +300,7 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  // 2. Resolve existing Auth user safely without duplicates, or require password to create one
+  // 3. Resolve existing Auth user safely or create one with verified email
   let authUserId: string | null = null;
   let authCreated = false;
 
@@ -273,8 +325,7 @@ Deno.serve(async (req: Request) => {
           password: initialPassword,
           email_confirm: true,
           user_metadata: { full_name: fullName },
-          app_metadata:
-            requestedRole === 'super_admin' ? { role: 'super_admin' } : { role: 'admin' },
+          app_metadata: { role: canonicalRole },
         });
 
       if (createAuthErr) {
@@ -317,7 +368,7 @@ Deno.serve(async (req: Request) => {
 
   if (!authUserId) {
     return jsonResponse(
-      { error: 'Unable to resolve non-null auth_user_id for new admin account.' },
+      { error: 'Unable to resolve non-null auth_user_id for new Sub Admin account.' },
       500
     );
   }
@@ -331,6 +382,14 @@ Deno.serve(async (req: Request) => {
       }
     }
   };
+
+  if (authUserId === PROTECTED_SUPER_ADMIN_ID) {
+    await rollbackAuthIfCreated();
+    return jsonResponse(
+      { error: 'Protected Super Admin UUID cannot be assigned to a Sub Admin record.' },
+      409
+    );
+  }
 
   // Link public.admin_users.id directly to auth.users.id::text (verified live schema has no user_id column)
   const { data: conflictingIdRow, error: conflictingIdErr } = await serviceClient
@@ -355,20 +414,17 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  // Every omitted permission explicitly defaults to false for Sub-Admins
-  const normalizedPermissions =
-    requestedRole === 'super_admin'
-      ? { ...FULL_PERMISSIONS }
-      : buildExplicitSubAdminPermissions(payload.permissions);
-
+  // Every omitted permission explicitly defaults to false; apk_management is strictly false
+  const normalizedPermissions = buildExplicitSubAdminPermissions(payload.permissions);
   const nowIso = new Date().toISOString();
 
+  // Live public.admin_users uses `password_hash` (never `password_has`); auth lives in Supabase Auth
   const insertPayload: Record<string, unknown> = {
     id: authUserId,
     identifier: cleanEmail,
     full_name: fullName,
-    password_has: 'supabase_auth_managed',
-    role: requestedRole,
+    password_hash: 'supabase_auth_managed',
+    role: canonicalRole,
     is_active: true,
     permissions: normalizedPermissions,
     created_by: callerEmail,
@@ -385,13 +441,35 @@ Deno.serve(async (req: Request) => {
 
     if (insertErr || !insertedRow) {
       await rollbackAuthIfCreated();
-      return jsonResponse(
-        { error: `Database insert failed: ${insertErr?.message || 'No row returned'}` },
-        500
-      );
+      const errMsg = insertErr?.message || 'No row returned';
+      if (/SUB_ADMIN_LIMIT_EXCEEDED|maximum 10 sub admin/i.test(errMsg)) {
+        return jsonResponse(
+          {
+            error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} Sub Admin accounts are allowed.`,
+            code: 'SUB_ADMIN_LIMIT_EXCEEDED',
+          },
+          409
+        );
+      }
+      if (/SUPER_ADMIN_SINGLETON|second super admin/i.test(errMsg)) {
+        return jsonResponse(
+          {
+            error: 'Forbidden: Exactly one Super Admin is permitted.',
+            code: 'SUPER_ADMIN_SINGLETON',
+          },
+          403
+        );
+      }
+      if (insertErr?.code === '23505' || /duplicate key/i.test(errMsg)) {
+        return jsonResponse(
+          { error: `Admin account "${cleanEmail}" already exists.` },
+          409
+        );
+      }
+      return jsonResponse({ error: `Database insert failed: ${errMsg}` }, 500);
     }
 
-    const { password_has: _p1, password_hash: _p2, ...safeAdminRow } =
+    const { password_hash: _pHash, password: _pw, ...safeAdminRow } =
       insertedRow as Record<string, unknown>;
 
     return jsonResponse({
