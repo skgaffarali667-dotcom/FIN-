@@ -132,8 +132,22 @@ export const QrUpiManagementSection: React.FC<QrUpiManagementSectionProps> = ({ 
     executeSave();
   };
 
-  const handleCopyUpi = () => {
-    navigator.clipboard.writeText(upiId);
+  const handleCopyUpi = async () => {
+    try {
+      await navigator.clipboard.writeText(upiId);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = upiId;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopiedUpi(true);
     setTimeout(() => setCopiedUpi(false), 2000);
   };

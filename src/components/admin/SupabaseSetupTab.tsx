@@ -57,7 +57,7 @@ export const SupabaseSetupTab: React.FC = () => {
   const [showKotlinSnippet, setShowKotlinSnippet] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
-  // Full 14-table + Buckets + RPC Schema Inspector & Legacy Auditor
+  // Full Schema + Buckets + RPC Schema Inspector & Legacy Auditor
   const [fullReport, setFullReport] = useState<FullSchemaInspectionReport | null>(null);
   const [auditReport, setAuditReport] = useState<DatabaseAuditReport | null>(null);
   const [isAuditing, setIsAuditing] = useState(false);
@@ -207,7 +207,7 @@ export const SupabaseSetupTab: React.FC = () => {
               Supabase Schema Inspector &amp; Master SQL Migration
             </h3>
             <p className="text-xs text-slate-500">
-              Live 14-table audit, Storage bucket verification, atomic RPC status, and non-destructive SQL proposals.
+              Live system table audit, Storage bucket verification, atomic RPC status, and non-destructive SQL proposals.
             </p>
           </div>
         </div>
@@ -228,14 +228,14 @@ export const SupabaseSetupTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Live 14-Table Requirements Inspector */}
+      {/* Live System Requirements Inspector */}
       <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
           <div>
             <div className="flex items-center gap-2 mb-1">
               <Activity className="w-4 h-4 text-blue-600" />
               <h4 className="text-sm font-bold text-slate-900 uppercase tracking-wider">
-                16-Table System Readiness &amp; Column Audit
+                {fullReport?.requirements.length || 22}-Table System Readiness &amp; Column Audit
               </h4>
             </div>
             <p className="text-xs text-slate-500">

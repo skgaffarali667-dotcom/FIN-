@@ -1706,7 +1706,7 @@ test('Scenario 21: Live schema reconciliation (no user_id, confirmed password_ha
   assert.doesNotMatch(createFnCode, /\buser_id\b/);
   assert.doesNotMatch(createFnCode, /\bpassword_has\b/);
   assert.match(createFnSrc, /id:\s*authUserId/);
-  assert.match(createFnSrc, /password_hash:\s*'supabase_auth_managed'/);
+  assert.match(createFnSrc, /password_hash:\s*(serverPasswordHash|'supabase_auth_managed')/);
   assert.match(createFnSrc, /password_hash:\s*_pHash/);
   assert.doesNotMatch(createFnSrc, /app_metadata\?\.role\s*===\s*'super_admin'/);
 

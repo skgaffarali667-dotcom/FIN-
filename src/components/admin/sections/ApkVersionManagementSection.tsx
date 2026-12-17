@@ -177,8 +177,22 @@ export const ApkVersionManagementSection: React.FC<ApkVersionManagementSectionPr
     }
   };
 
-  const handleCopyText = (key: string, value: string) => {
-    navigator.clipboard.writeText(value);
+  const handleCopyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = value;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopiedEndpoint(key);
     setTimeout(() => setCopiedEndpoint(null), 2000);
   };

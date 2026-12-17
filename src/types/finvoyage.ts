@@ -12,6 +12,7 @@ export type AdminPermissionKey =
   | 'referrals'
   | 'support'
   | 'reports'
+  | 'market_control'
   | 'apk_management'
   | 'settings'
   | 'sql_management';
@@ -42,6 +43,7 @@ export const ADMIN_PERMISSION_META: {
   { key: 'referrals', label: 'Referrals', description: 'Monitor referral invitations, rewards ledger & payout statuses' },
   { key: 'support', label: 'Help Desk / Support', description: 'Assign tickets, reply to APK inquiries, and resolve issues' },
   { key: 'reports', label: 'Reports & Export', description: 'Generate filtered financial/operational reports and export CSVs' },
+  { key: 'market_control', label: 'Live Market Control', description: 'Configure and control simulated live market sessions, speed, and direction' },
   { key: 'apk_management', label: 'APK Upload & Releases', description: 'Super Admin Only (enforced by database & Storage RLS)' },
   { key: 'settings', label: 'App Settings', description: 'Configure global draw price, event status, limits & maintenance mode' },
   { key: 'sql_management', label: 'SQL & Schema Inspector', description: 'Inspect live Supabase schema and review SQL migration proposals' },
@@ -61,6 +63,7 @@ export const FULL_ADMIN_PERMISSIONS: AdminPermissions = {
   referrals: true,
   support: true,
   reports: true,
+  market_control: true,
   apk_management: true,
   settings: true,
   sql_management: true,
@@ -80,6 +83,7 @@ export const DEFAULT_SUBADMIN_PERMISSIONS: AdminPermissions = {
   referrals: false,
   support: false,
   reports: false,
+  market_control: false,
   apk_management: false,
   settings: false,
   sql_management: false,
@@ -524,4 +528,107 @@ export interface FullSchemaInspectionReport {
     note: string;
   }[];
   preservedMerchantUpi: string;
+}
+
+export type MarketDirection = 'UP' | 'DOWN' | 'SIDEWAYS' | 'AUTO';
+export type MarketTrend = 'UP' | 'DOWN' | 'SIDEWAYS';
+export type MarketSessionStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'running'
+  | 'paused'
+  | 'stopped'
+  | 'completed';
+
+export interface MarketSettings {
+  id: string;
+  is_enabled: boolean;
+  starting_price: number;
+  target_profit_offset: number;
+  target_loss_offset: number;
+  max_upward_movement: number;
+  max_downward_movement: number;
+  duration_seconds: number;
+  movement_speed_ms: number;
+  volatility: number;
+  direction: MarketDirection;
+  is_simulated: true;
+  disclaimer_text: string;
+  updated_at: string;
+}
+
+export interface MarketSession {
+  id: string;
+  session_code: string;
+  title: string;
+  status: MarketSessionStatus;
+  is_enabled: boolean;
+  is_simulated: true;
+  starting_price: number;
+  current_price: number;
+  high_price: number;
+  low_price: number;
+  profit_loss_amount: number;
+  profit_loss_percent: number;
+  target_profit_offset: number;
+  target_loss_offset: number;
+  max_upward_movement: number;
+  max_downward_movement: number;
+  min_allowed_price: number;
+  max_allowed_price: number;
+  target_profit_price: number;
+  target_loss_price: number;
+  duration_seconds: number;
+  elapsed_active_seconds: number;
+  remaining_seconds: number;
+  movement_speed_ms: number;
+  volatility: number;
+  direction: MarketDirection;
+  actual_trend: MarketTrend;
+  scheduled_start_at: string | null;
+  scheduled_end_at: string | null;
+  started_at: string | null;
+  paused_at: string | null;
+  ended_at: string | null;
+  last_tick_at: string | null;
+  sequence_number: number;
+  disclaimer: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MarketPricePoint {
+  session_id: string;
+  sequence_number: number;
+  price: number;
+  delta: number;
+  pct_change: number;
+  direction: MarketDirection;
+  actual_trend: MarketTrend;
+  recorded_at: string;
+  is_simulated: true;
+}
+
+export interface MarketEvent {
+  id: number;
+  session_id: string | null;
+  event_type: string;
+  actor_id: string;
+  actor_email: string;
+  actor_role: string;
+  summary: string;
+  before_state: Record<string, unknown> | null;
+  after_state: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface LiveMarketSnapshot {
+  is_simulated: true;
+  disclaimer: string;
+  market_enabled: boolean;
+  settings_enabled: boolean;
+  total_sessions: number;
+  server_time: string;
+  default_settings: Omit<MarketSettings, 'id' | 'is_simulated' | 'disclaimer_text'> | null;
+  session: MarketSession | null;
 }

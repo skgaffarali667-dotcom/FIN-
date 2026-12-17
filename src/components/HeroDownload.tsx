@@ -47,7 +47,7 @@ export const HeroDownload: React.FC<HeroDownloadProps> = ({
 
   const handleCopySha256 = () => {
     if (!release) return;
-    navigator.clipboard.writeText(release.sha256_checksum);
+    navigator.clipboard?.writeText(release.sha256_checksum).catch(() => {});
     setCopiedHash(true);
     setTimeout(() => setCopiedHash(false), 2000);
   };
@@ -78,7 +78,7 @@ export const HeroDownload: React.FC<HeroDownloadProps> = ({
 
   if (!release) {
     return (
-      <section className="py-20 bg-gradient-to-b from-blue-50/60 to-white text-center">
+      <section id="overview" className="py-20 bg-gradient-to-b from-blue-50/60 to-white text-center">
         <div className="max-w-xl mx-auto px-4">
           {errorMessage ? (
             <div className="p-5 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-900 inline-flex items-start gap-3 text-left">
@@ -162,7 +162,7 @@ export const HeroDownload: React.FC<HeroDownloadProps> = ({
                   Architecture
                 </span>
                 <span className="text-sm font-semibold text-slate-900 mt-0.5 truncate" title={release.architecture}>
-                  {release.architecture.split(' ')[0]}
+                  {(release.architecture || 'Universal').split(' ')[0]}
                 </span>
               </div>
               <div className="flex flex-col">

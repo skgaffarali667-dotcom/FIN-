@@ -184,6 +184,7 @@ export function normalizePermissions(
     referrals: Boolean(source.referrals),
     support: Boolean(source.support),
     reports: Boolean(source.reports),
+    market_control: Boolean(source.market_control),
     apk_management: false,
     settings: Boolean(source.settings),
     sql_management: Boolean(source.sql_management),
@@ -233,7 +234,10 @@ export function hasAdminPermission(
   if (context.aal !== 'aal2') return false;
   if (Date.now() >= context.sessionExpiresAt) return false;
   if (context.role === 'super_admin') return true;
-  if (permission === 'apk_management') return false;
+  const key = String(permission || '').trim().toLowerCase();
+  if (key === 'apk_management' || key === 'admin_management' || key === 'activity_logs') {
+    return false;
+  }
   return Boolean(context.permissions?.[permission]);
 }
 

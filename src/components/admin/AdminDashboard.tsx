@@ -27,6 +27,7 @@ import {
   Lock,
   Smartphone,
   IndianRupee,
+  TrendingUp,
 } from 'lucide-react';
 import { AppRelease } from '../../types/release';
 import {
@@ -72,6 +73,7 @@ import { ApkVersionManagementSection } from './sections/ApkVersionManagementSect
 import { AdminManagementSection } from './sections/AdminManagementSection';
 import { ReportsSection } from './sections/ReportsSection';
 import { ActivityLogsSection } from './sections/ActivityLogsSection';
+import { LiveMarketControlSection } from './sections/LiveMarketControlSection';
 import { SupabaseSetupTab } from './SupabaseSetupTab';
 import { AdminSecurityModal } from './AdminSecurityModal';
 import finvoyageLogo from '../../assets/images/finvoyage_logo_1793988190637.jpg';
@@ -102,6 +104,7 @@ type AdminTab =
   | 'helpdesk'
   | 'reports'
   | 'admin_management'
+  | 'live_market_control'
   | 'activity_logs'
   | 'settings'
   | 'apk_version_management'
@@ -187,6 +190,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           'payment_settings',
           'app_settings',
           'admin_users',
+          'market_sessions',
         ].filter(hasTable);
 
         if (
@@ -424,6 +428,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     {
       label: 'Super Admin & APK Portal',
       items: [
+        { id: 'live_market_control', label: 'LIVE MARKET CONTROL', icon: TrendingUp, requiredPermission: 'market_control' },
         { id: 'apk_version_management', label: 'APK Management', icon: Download, badge: releases.length, superAdminOnly: true },
         { id: 'admin_management', label: 'Admin Management', icon: UserCog, superAdminOnly: true },
         { id: 'activity_logs', label: 'Activity Logs', icon: History, superAdminOnly: true },
@@ -731,6 +736,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 currentAdminEmail={adminEmail}
                 onNavigateTab={handleNavigateTab}
               />
+            )}
+
+            {activeTab === 'live_market_control' && isTabPermitted('live_market_control') && (
+              <LiveMarketControlSection isSuperAdmin={isSuperAdmin} />
             )}
 
             {activeTab === 'activity_logs' && isTabPermitted('activity_logs') && (

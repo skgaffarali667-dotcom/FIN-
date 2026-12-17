@@ -232,7 +232,7 @@ AS $$
   );
 $$;
 
--- Granular 16-Permission Check for Sub-Admins (requires AAL2 MFA)
+-- Granular Permission Check for Sub-Admins (requires AAL2 MFA; blocks super-admin-only modules)
 CREATE OR REPLACE FUNCTION public.has_admin_permission(perm_key text)
 RETURNS boolean
 LANGUAGE sql
@@ -249,7 +249,7 @@ AS $$
       public.is_super_admin()
       OR (
         nullif(trim(coalesce(perm_key, '')), '') IS NOT NULL
-        AND lower(trim(coalesce(perm_key, ''))) <> 'apk_management'
+        AND lower(trim(coalesce(perm_key, ''))) NOT IN ('apk_management', 'admin_management', 'activity_logs')
         AND EXISTS (
           SELECT 1
           FROM public.admin_users a
@@ -290,7 +290,7 @@ GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.has_admin_permission(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_finvoyage_admin() TO authenticated;
 
--- Concurrency-safe trigger enforcing 1 Super Admin + max 10 Sub Admins + Super Admin protection
+-- Concurrency-safe trigger enforcing 1 Super Admin + max 10 active Sub Admins + Super Admin protection
 CREATE OR REPLACE FUNCTION public.enforce_admin_users_security_invariants()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -298,7 +298,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_subadmin_count bigint := 0;
+  v_active_subadmin_count bigint := 0;
   v_super_count bigint := 0;
   v_norm_role text;
   v_old_role text;
@@ -326,9 +326,15 @@ BEGIN
       END IF;
     ELSE
       NEW.permissions := jsonb_set(coalesce(NEW.permissions, '{}'::jsonb), '{apk_management}', 'false'::jsonb, true);
-      SELECT count(*) INTO v_subadmin_count FROM public.admin_users WHERE lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin');
-      IF v_subadmin_count >= 10 THEN
-        RAISE EXCEPTION 'SUB_ADMIN_LIMIT_EXCEEDED: Maximum 10 Sub Admin accounts are allowed.';
+      IF coalesce(NEW.is_active, true) = true THEN
+        SELECT count(*)
+        INTO v_active_subadmin_count
+        FROM public.admin_users
+        WHERE lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin')
+          AND coalesce(is_active, true) = true;
+        IF v_active_subadmin_count >= 10 THEN
+          RAISE EXCEPTION 'SUB_ADMIN_LIMIT_EXCEEDED: Maximum 10 active Sub Admin accounts are allowed.';
+        END IF;
       END IF;
     END IF;
     RETURN NEW;
@@ -341,6 +347,17 @@ BEGIN
     END IF;
     IF v_norm_role = 'super_admin' THEN
       RAISE EXCEPTION 'SUPER_ADMIN_PROMOTION_BLOCKED: Promoting any Sub Admin to Super Admin is prohibited.';
+    END IF;
+    IF coalesce(OLD.is_active, true) = false AND coalesce(NEW.is_active, true) = true THEN
+      SELECT count(*)
+      INTO v_active_subadmin_count
+      FROM public.admin_users
+      WHERE lower(trim(coalesce(role, ''))) IN ('sub_admin', 'admin')
+        AND coalesce(is_active, true) = true
+        AND id <> OLD.id;
+      IF v_active_subadmin_count >= 10 THEN
+        RAISE EXCEPTION 'SUB_ADMIN_LIMIT_EXCEEDED: Maximum 10 active Sub Admin accounts are allowed.';
+      END IF;
     END IF;
     NEW.permissions := jsonb_set(coalesce(NEW.permissions, '{}'::jsonb), '{apk_management}', 'false'::jsonb, true);
     NEW.updated_at := coalesce(NEW.updated_at, now());

@@ -29,8 +29,22 @@ export const AndroidIntegrationModal: React.FC<AndroidIntegrationModalProps> = (
 
   if (!isOpen) return null;
 
-  const handleCopy = (key: string, text: string) => {
-    navigator.clipboard.writeText(text);
+  const handleCopy = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopiedTab(key);
     setTimeout(() => setCopiedTab(null), 2000);
   };

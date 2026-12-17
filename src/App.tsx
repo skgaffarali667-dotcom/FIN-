@@ -205,7 +205,7 @@ export default function App() {
     };
   }, []);
 
-  // Periodic & window-focus session/permission/AAL2 validation while Admin Dashboard is open
+  // Periodic, window-focus, and realtime admin_users session/permission/AAL2 validation while Admin Dashboard is open
   useEffect(() => {
     if (!isAdminView || !adminUser) return;
 
@@ -214,11 +214,20 @@ export default function App() {
       applySessionCheckResult(res);
     };
 
+    const handleRealtimeAdminChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ table?: string }>).detail;
+      if (detail?.table === 'admin_users') {
+        void revalidate();
+      }
+    };
+
     const intervalId = window.setInterval(revalidate, 60000);
     window.addEventListener('focus', revalidate);
+    window.addEventListener('finvoyage:realtime', handleRealtimeAdminChange);
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener('focus', revalidate);
+      window.removeEventListener('finvoyage:realtime', handleRealtimeAdminChange);
     };
   }, [isAdminView, adminUser]);
 
@@ -268,7 +277,9 @@ export default function App() {
         latestPublishedRelease.apk_download_url,
         latestPublishedRelease.apk_file_name || `finvoyage-v${latestPublishedRelease.version_name}.apk`
       );
+      return;
     }
+    scrollToSection('overview');
   };
 
   const scrollToSection = (id: string) => {
@@ -329,18 +340,8 @@ export default function App() {
     }
   }
 
-  if (isLoading && releases.length === 0) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500 gap-3 text-sm">
-        <Loader2 className="w-5 h-5 text-blue-600 animate-spin" />
-        <span>Loading FINVOYAGE APK Portal...</span>
-      </div>
-    );
-  }
-
-  // Admin Area — Strict AAL2 MFA Gate (never mount AdminDashboard without verified AAL2 adminContext)
+  // Admin Area — Strict AAL2 MFA Gate (render before public loading screen so release refreshes never unmount AdminDashboard)
   if (isAdminView && adminUser && adminContext && adminContext.aal === 'aal2') {
-
     return (
       <>
         {!isOnline && (
@@ -364,6 +365,15 @@ export default function App() {
           }}
         />
       </>
+    );
+  }
+
+  if (isLoading && releases.length === 0) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500 gap-3 text-sm">
+        <Loader2 className="w-5 h-5 text-blue-600 animate-spin" />
+        <span>Loading FINVOYAGE APK Portal...</span>
+      </div>
     );
   }
 

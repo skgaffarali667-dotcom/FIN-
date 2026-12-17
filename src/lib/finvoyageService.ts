@@ -767,12 +767,80 @@ export async function fetchAdminAccounts(): Promise<FeatureQueryResult<AdminAcco
   };
 }
 
+async function parseEdgeFunctionInvokeError(
+  fnErr: any,
+  fnData: any
+): Promise<{ message: string; code: string; isNotDeployed: boolean }> {
+  let serverMsg = '';
+  let serverCode = '';
+  let httpStatus = 0;
+  try {
+    const errCtx = fnErr?.context;
+    if (errCtx && typeof errCtx.status === 'number') {
+      httpStatus = errCtx.status;
+    }
+    if (errCtx && typeof errCtx.json === 'function') {
+      const parsed = await errCtx.json();
+      serverMsg = parsed?.error || '';
+      serverCode = parsed?.code || '';
+    }
+  } catch {
+    // ignore non-JSON body
+  }
+
+  const rawMsg = serverMsg || fnData?.error || fnErr?.message || '';
+  const code = serverCode || fnData?.code || '';
+  const isNotDeployed =
+    httpStatus === 404 ||
+    (/404|not found|failed to send a request|relay|edge function/i.test(rawMsg) && !serverMsg);
+
+  return {
+    message: rawMsg || 'Edge Function invocation failed.',
+    code,
+    isNotDeployed,
+  };
+}
+
+function mapAdminAccountRow(row: Record<string, any>): AdminAccount {
+  const rawRole = String(row.role || 'sub_admin').toLowerCase().trim();
+  const role: AdminRole =
+    rawRole === 'super_admin'
+      ? 'super_admin'
+      : rawRole === 'sub_admin'
+        ? 'sub_admin'
+        : 'admin';
+  const resolvedEmail = String(row.identifier || row.email || '');
+  return {
+    id: String(row.id),
+    email: resolvedEmail,
+    full_name: String(row.full_name || resolvedEmail || 'Admin'),
+    role,
+    is_active: row.is_active !== false,
+    permissions: normalizePermissions(row.permissions, role),
+    created_by: row.created_by || null,
+    created_at: String(row.created_at || new Date().toISOString()),
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+    last_login_at: row.last_login_at ? String(row.last_login_at) : null,
+  };
+}
+
+function isMissingRpcOrTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return (
+    err.code === 'PGRST202' ||
+    err.code === '42883' ||
+    /could not find the function|does not exist|schema cache/i.test(msg)
+  );
+}
+
 export async function createAdminAccount(params: {
   email: string;
   full_name: string;
   role: AdminRole;
   permissions: AdminPermissions;
   initialPassword?: string;
+  is_active?: boolean;
 }): Promise<AdminAccount> {
   requireSuperAdmin();
   assertOnline('Creating admin accounts');
@@ -791,8 +859,9 @@ export async function createAdminAccount(params: {
     throw new Error('Please provide a valid admin email address.');
   }
 
-  const trimmedPassword = params.initialPassword?.trim() || '';
-  if (trimmedPassword && trimmedPassword.length < 8) {
+  const rawInitialPassword =
+    typeof params.initialPassword === 'string' ? params.initialPassword : '';
+  if (rawInitialPassword && rawInitialPassword.length < 8) {
     throw new Error('Initial password must be at least 8 characters long.');
   }
 
@@ -805,36 +874,25 @@ export async function createAdminAccount(params: {
 
   const targetRole: AdminRole = 'sub_admin';
   const normalizedPerms = normalizePermissions(params.permissions, targetRole);
+  const initialIsActive = params.is_active !== false;
 
   const { data: fnData, error: fnErr } = await supabase.functions.invoke('create-admin-user', {
     body: {
+      action: 'create',
       email: cleanEmail,
       full_name: params.full_name.trim() || cleanEmail.split('@')[0],
       role: targetRole,
       permissions: normalizedPerms,
-      initial_password: trimmedPassword || undefined,
+      initial_password: rawInitialPassword || undefined,
+      is_active: initialIsActive,
     },
   });
 
   if (fnErr || !fnData?.admin) {
-    let serverMsg = '';
-    try {
-      const errCtx = (fnErr as any)?.context;
-      if (errCtx && typeof errCtx.json === 'function') {
-        const parsed = await errCtx.json();
-        serverMsg = parsed?.error || '';
-      }
-    } catch {
-      // ignore non-JSON error body
-    }
-
-    const rawMsg = serverMsg || fnData?.error || fnErr?.message || '';
-    const isNotDeployed =
-      /404|not found|failed to send a request|relay|edge function/i.test(rawMsg) && !serverMsg;
-
-    const finalMsg = isNotDeployed
+    const parsedErr = await parseEdgeFunctionInvokeError(fnErr, fnData);
+    const finalMsg = parsedErr.isNotDeployed
       ? 'Server-side Edge Function "create-admin-user" is not deployed or unreachable. Deploy supabase/functions/create-admin-user first (direct client signUp/insert is disabled for security).'
-      : rawMsg || 'Failed to provision Sub Admin account via create-admin-user Edge Function.';
+      : parsedErr.message || 'Failed to provision Sub Admin account via create-admin-user Edge Function.';
 
     await logAdminActivity({
       action: 'create_admin',
@@ -856,31 +914,13 @@ export async function createAdminAccount(params: {
     afterData: {
       identifier: cleanEmail,
       role: targetRole,
+      is_active: created.is_active !== false,
       permissions: normalizedPerms,
       auth_created: Boolean(fnData.auth_created),
     },
   });
 
-  const rawCreatedRole = String(created.role || 'sub_admin').toLowerCase().trim();
-  const role: AdminRole =
-    rawCreatedRole === 'super_admin'
-      ? 'super_admin'
-      : rawCreatedRole === 'sub_admin'
-        ? 'sub_admin'
-        : 'admin';
-
-  return {
-    id: String(created.id),
-    email: String(created.identifier || cleanEmail),
-    full_name: String(created.full_name || cleanEmail),
-    role,
-    is_active: created.is_active !== false,
-    permissions: normalizePermissions(created.permissions, role),
-    created_by: created.created_by || null,
-    created_at: String(created.created_at || new Date().toISOString()),
-    updated_at: created.updated_at ? String(created.updated_at) : undefined,
-    last_login_at: created.last_login_at ? String(created.last_login_at) : null,
-  };
+  return mapAdminAccountRow({ ...created, identifier: created.identifier || cleanEmail });
 }
 
 export async function updateAdminAccountPermissions(
@@ -890,14 +930,15 @@ export async function updateAdminAccountPermissions(
     role?: AdminRole;
     permissions?: AdminPermissions;
     is_active?: boolean;
+    newPassword?: string;
   }
 ): Promise<void> {
-  requireSuperAdmin();
+  const ctx = requireSuperAdmin();
   assertOnline('Updating admin permissions');
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
 
-  if (adminId === PROTECTED_SUPER_ADMIN_ID) {
+  if (adminId === PROTECTED_SUPER_ADMIN_ID || adminId === ctx.userId) {
     throw new Error(
       'Security Guard: The existing Super Admin record is protected and cannot be modified.'
     );
@@ -909,6 +950,84 @@ export async function updateAdminAccountPermissions(
     );
   }
 
+  const rawNewPassword = typeof updates.newPassword === 'string' ? updates.newPassword : '';
+  if (rawNewPassword && rawNewPassword.length < 8) {
+    throw new Error('New password must be at least 8 characters long.');
+  }
+
+  const sanitizedPerms =
+    updates.permissions !== undefined
+      ? normalizePermissions(updates.permissions, 'sub_admin')
+      : undefined;
+
+  let edgeHandled = false;
+  let edgeErrorToThrow: Error | null = null;
+
+  // 1. Primary path: server-side Edge Function (supports full Auth + bcrypt password sync & active cap check)
+  try {
+    const { data: fnData, error: fnErr } = await supabase.functions.invoke('create-admin-user', {
+      body: {
+        action: 'update',
+        admin_id: adminId,
+        full_name: updates.full_name?.trim(),
+        role: updates.role === 'admin' ? 'admin' : updates.role ? 'sub_admin' : undefined,
+        permissions: sanitizedPerms,
+        is_active: updates.is_active,
+        new_password: rawNewPassword || undefined,
+      },
+    });
+
+    if (!fnErr && fnData?.admin && fnData?.action === 'update') {
+      edgeHandled = true;
+    } else if (fnErr || fnData?.error) {
+      const parsedErr = await parseEdgeFunctionInvokeError(fnErr, fnData);
+      if (!parsedErr.isNotDeployed && parsedErr.message) {
+        edgeErrorToThrow = new Error(parsedErr.message);
+      }
+    }
+  } catch (edgeErr: any) {
+    const msg = edgeErr?.message || String(edgeErr);
+    if (!/404|not found|failed to send a request|relay/i.test(msg)) {
+      edgeErrorToThrow = new Error(msg);
+    }
+  }
+
+  if (edgeErrorToThrow) throw edgeErrorToThrow;
+  if (edgeHandled) return;
+
+  // 2. Secondary path: server-side Postgres RPC (enforces active cap, pgcrypto bcrypt, and audit log)
+  let rpcHandled = false;
+  let rpcErrorToThrow: Error | null = null;
+  try {
+    const { data: rpcData, error: rpcErr } = await supabase.rpc('admin_upsert_sub_admin', {
+      p_id: adminId,
+      p_full_name: updates.full_name?.trim() ?? null,
+      p_password: rawNewPassword || null,
+      p_permissions: sanitizedPerms ?? null,
+      p_is_active: updates.is_active ?? null,
+    });
+    if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as any).id) {
+      rpcHandled = true;
+    } else if (rpcErr && !isMissingRpcOrTableError(rpcErr)) {
+      rpcErrorToThrow = new Error(rpcErr.message);
+    }
+  } catch (rpcCatchErr: any) {
+    const msg = rpcCatchErr?.message || String(rpcCatchErr);
+    if (!/does not exist|PGRST202|42883|schema cache/i.test(msg)) {
+      rpcErrorToThrow = new Error(msg);
+    }
+  }
+
+  if (rpcErrorToThrow) throw rpcErrorToThrow;
+  if (rpcHandled) return;
+
+  if (rawNewPassword) {
+    throw new Error(
+      'Password update requires deployed "create-admin-user" Edge Function or Migration 15 RPCs.'
+    );
+  }
+
+  // 3. RLS-protected direct table update (metadata/permissions/status only; trigger still enforces invariants)
   const adminInfo = await getExposedTableInfo('admin_users');
   const adminSafeSelect = buildSafeSelectClause('admin_users', adminInfo.columns);
   const { data: beforeRaw } = await supabase
@@ -933,13 +1052,13 @@ export async function updateAdminAccountPermissions(
   const rawPayload: Record<string, any> = {
     updated_at: new Date().toISOString(),
   };
-  if (updates.full_name !== undefined) rawPayload.full_name = updates.full_name;
+  if (updates.full_name !== undefined) rawPayload.full_name = updates.full_name.trim();
   if (updates.role !== undefined) {
     rawPayload.role = updates.role === 'admin' ? 'admin' : 'sub_admin';
   }
   if (updates.is_active !== undefined) rawPayload.is_active = updates.is_active;
-  if (updates.permissions !== undefined) {
-    rawPayload.permissions = normalizePermissions(updates.permissions, 'sub_admin');
+  if (sanitizedPerms !== undefined) {
+    rawPayload.permissions = sanitizedPerms;
   }
 
   const { filtered } = await filterPayloadToExistingColumns('admin_users', rawPayload);
@@ -960,6 +1079,110 @@ export async function updateAdminAccountPermissions(
     beforeData: safeBeforeRow,
     afterData: filtered,
   });
+}
+
+export async function upsertSubAdminToCloud(params: {
+  id?: string;
+  email: string;
+  full_name: string;
+  role?: AdminRole;
+  permissions: AdminPermissions;
+  password?: string;
+  is_active?: boolean;
+}): Promise<AdminAccount | null> {
+  if (params.id) {
+    await updateAdminAccountPermissions(params.id, {
+      full_name: params.full_name,
+      role: params.role || 'sub_admin',
+      permissions: params.permissions,
+      is_active: params.is_active,
+      newPassword: params.password || undefined,
+    });
+    const listRes = await fetchAdminAccounts();
+    return listRes.data.find(a => a.id === params.id) || null;
+  }
+
+  return createAdminAccount({
+    email: params.email,
+    full_name: params.full_name,
+    role: params.role || 'sub_admin',
+    permissions: params.permissions,
+    initialPassword: params.password || undefined,
+    is_active: params.is_active,
+  });
+}
+
+export async function toggleSubAdminStatusInCloud(
+  adminId: string,
+  isActive: boolean
+): Promise<void> {
+  const ctx = requireSuperAdmin();
+  assertOnline('Toggling Sub Admin status');
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client is not connected.');
+
+  if (adminId === PROTECTED_SUPER_ADMIN_ID || adminId === ctx.userId) {
+    throw new Error(
+      'Security Guard: The existing Super Admin account status cannot be modified.'
+    );
+  }
+
+  let edgeHandled = false;
+  let edgeErrorToThrow: Error | null = null;
+
+  // 1. Primary path: server-side Edge Function (enforces active cap & revokes Auth sessions on disable)
+  try {
+    const { data: fnData, error: fnErr } = await supabase.functions.invoke('create-admin-user', {
+      body: {
+        action: 'toggle_status',
+        admin_id: adminId,
+        is_active: isActive,
+      },
+    });
+
+    if (!fnErr && fnData?.admin && fnData?.action === 'toggle_status') {
+      edgeHandled = true;
+    } else if (fnErr || fnData?.error) {
+      const parsedErr = await parseEdgeFunctionInvokeError(fnErr, fnData);
+      if (!parsedErr.isNotDeployed && parsedErr.message) {
+        edgeErrorToThrow = new Error(parsedErr.message);
+      }
+    }
+  } catch (edgeErr: any) {
+    const msg = edgeErr?.message || String(edgeErr);
+    if (!/404|not found|failed to send a request|relay/i.test(msg)) {
+      edgeErrorToThrow = new Error(msg);
+    }
+  }
+
+  if (edgeErrorToThrow) throw edgeErrorToThrow;
+  if (edgeHandled) return;
+
+  // 2. Secondary path: server-side Postgres RPC
+  let rpcHandled = false;
+  let rpcErrorToThrow: Error | null = null;
+  try {
+    const { data: rpcData, error: rpcErr } = await supabase.rpc('admin_toggle_sub_admin_status', {
+      p_admin_id: adminId,
+      p_is_active: isActive,
+    });
+    if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as any).id) {
+      rpcHandled = true;
+    } else if (rpcErr && !isMissingRpcOrTableError(rpcErr)) {
+      rpcErrorToThrow = new Error(rpcErr.message);
+    }
+  } catch (rpcCatchErr: any) {
+    const msg = rpcCatchErr?.message || String(rpcCatchErr);
+    if (!/does not exist|PGRST202|42883|schema cache/i.test(msg)) {
+      rpcErrorToThrow = new Error(msg);
+    }
+  }
+
+  if (rpcErrorToThrow) throw rpcErrorToThrow;
+  if (rpcHandled) return;
+
+  // 3. Fallback to RLS-protected direct table update
+  await updateAdminAccountPermissions(adminId, { is_active: isActive });
 }
 
 export async function resetSubAdminAccess(
@@ -993,20 +1216,10 @@ export async function resetSubAdminAccess(
   }
 
   const resetPerms = { ...DEFAULT_SUBADMIN_PERMISSIONS };
-  const { filtered } = await filterPayloadToExistingColumns('admin_users', {
+  await updateAdminAccountPermissions(adminId, {
     is_active: true,
     permissions: resetPerms,
-    updated_at: new Date().toISOString(),
   });
-
-  const { error: updErr } = await supabase
-    .from('admin_users')
-    .update(filtered)
-    .eq('id', adminId);
-
-  if (updErr) {
-    throw new Error(`Failed to reset Sub-Admin permissions: ${updErr.message}`);
-  }
 
   let passwordResetSent = false;
   let note = `Permissions reset to strict baseline (all module permissions disabled) and access enabled for ${targetEmail || adminId}.`;
@@ -1046,12 +1259,68 @@ export async function resetSubAdminAccess(
 export async function deleteAdminAccount(adminId: string, email: string): Promise<void> {
   const ctx = requireSuperAdmin();
   assertOnline('Removing admin accounts');
-  if (adminId === PROTECTED_SUPER_ADMIN_ID || email.toLowerCase() === ctx.email.toLowerCase()) {
+  if (
+    adminId === PROTECTED_SUPER_ADMIN_ID ||
+    adminId === ctx.userId ||
+    email.toLowerCase() === ctx.email.toLowerCase()
+  ) {
     throw new Error('Safety rule: The protected Super Admin account cannot be deleted.');
   }
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client is not connected.');
 
+  let edgeHandled = false;
+  let edgeErrorToThrow: Error | null = null;
+
+  // 1. Primary path: server-side Edge Function (deletes admin_users & auth.users cleanly, preserves historical audit logs)
+  try {
+    const { data: fnData, error: fnErr } = await supabase.functions.invoke('create-admin-user', {
+      body: {
+        action: 'delete',
+        admin_id: adminId,
+      },
+    });
+    if (!fnErr && fnData?.deleted && fnData?.action === 'delete') {
+      edgeHandled = true;
+    } else if (fnErr || fnData?.error) {
+      const parsedErr = await parseEdgeFunctionInvokeError(fnErr, fnData);
+      if (!parsedErr.isNotDeployed && parsedErr.message) {
+        edgeErrorToThrow = new Error(parsedErr.message);
+      }
+    }
+  } catch (edgeErr: any) {
+    const msg = edgeErr?.message || String(edgeErr);
+    if (!/404|not found|failed to send a request|relay/i.test(msg)) {
+      edgeErrorToThrow = new Error(msg);
+    }
+  }
+
+  if (edgeErrorToThrow) throw edgeErrorToThrow;
+  if (edgeHandled) return;
+
+  // 2. Secondary path: server-side Postgres RPC
+  let rpcHandled = false;
+  let rpcErrorToThrow: Error | null = null;
+  try {
+    const { data: rpcData, error: rpcErr } = await supabase.rpc('admin_delete_sub_admin', {
+      p_admin_id: adminId,
+    });
+    if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as any).deleted) {
+      rpcHandled = true;
+    } else if (rpcErr && !isMissingRpcOrTableError(rpcErr)) {
+      rpcErrorToThrow = new Error(rpcErr.message);
+    }
+  } catch (rpcCatchErr: any) {
+    const msg = rpcCatchErr?.message || String(rpcCatchErr);
+    if (!/does not exist|PGRST202|42883|schema cache/i.test(msg)) {
+      rpcErrorToThrow = new Error(msg);
+    }
+  }
+
+  if (rpcErrorToThrow) throw rpcErrorToThrow;
+  if (rpcHandled) return;
+
+  // 3. Fallback to RLS-protected direct table delete (historical admin_activity_logs remain preserved)
   const adminInfo = await getExposedTableInfo('admin_users');
   const adminSafeSelect = buildSafeSelectClause('admin_users', adminInfo.columns);
   const { data: rawRow } = await supabase
@@ -1075,7 +1344,7 @@ export async function deleteAdminAccount(adminId: string, email: string): Promis
     action: 'delete_admin',
     module: 'admin_management',
     targetId: adminId,
-    details: `Removed Sub Admin account ${targetEmail}`,
+    details: `Removed Sub Admin account ${targetEmail} (historical audit logs preserved)`,
     beforeData: { identifier: targetEmail, id: adminId },
   });
 }
@@ -4459,6 +4728,26 @@ const MASTER_SCHEMA_REQUIREMENTS: {
     purpose: 'Global 180-seat pricing, limits, WhatsApp support & maintenance toggle',
     expectedColumns: ['id', 'seat_price', 'total_seats', 'event_status', 'min_deposit', 'min_withdrawal', 'referral_bonus', 'is_maintenance_mode'],
   },
+  {
+    table: 'market_settings',
+    purpose: 'Live Simulated Market configuration (starting price, targets, bounds, speed, volatility, direction)',
+    expectedColumns: ['id', 'is_enabled', 'starting_price', 'target_profit_offset', 'target_loss_offset', 'max_upward_movement', 'max_downward_movement', 'duration_seconds', 'movement_speed_ms', 'volatility', 'direction'],
+  },
+  {
+    table: 'market_sessions',
+    purpose: 'Server-authoritative Live Simulated Market sessions synced via Realtime',
+    expectedColumns: ['id', 'session_code', 'status', 'direction', 'starting_price', 'current_price', 'high_price', 'low_price', 'sequence_number', 'started_at', 'ended_at', 'is_simulated'],
+  },
+  {
+    table: 'market_price_history',
+    purpose: 'Tick-by-tick price history points for simulated market chart rendering',
+    expectedColumns: ['id', 'session_id', 'sequence_number', 'price', 'delta', 'actual_trend', 'recorded_at'],
+  },
+  {
+    table: 'market_events',
+    purpose: 'Immutable Live Simulated Market admin control & lifecycle audit log',
+    expectedColumns: ['id', 'session_id', 'event_type', 'actor_id', 'actor_email', 'summary', 'created_at'],
+  },
 ];
 
 export async function inspectFullSystemSchema(): Promise<FullSchemaInspectionReport> {
@@ -4586,6 +4875,17 @@ export async function inspectFullSystemSchema(): Promise<FullSchemaInspectionRep
     'get_admin_referral_commission_summary',
     'get_admin_referral_commission_history',
     'get_my_referral_commission_dashboard',
+    'admin_get_sub_admin_capacity',
+    'admin_list_sub_admins',
+    'admin_upsert_sub_admin',
+    'admin_toggle_sub_admin_status',
+    'admin_delete_sub_admin',
+    'get_live_market_state',
+    'get_live_market_history',
+    'advance_live_market_tick',
+    'admin_update_market_settings',
+    'admin_create_market_session',
+    'admin_control_market_session',
   ];
 
   if (fullSchema.ok) {
@@ -4678,7 +4978,13 @@ export async function auditDatabaseSchema(): Promise<DatabaseAuditReport> {
     'notification_deliveries',
     'campaigns',
     'referrals',
+    'referral_commission_settings',
+    'referral_commissions',
     'app_settings',
+    'market_settings',
+    'market_sessions',
+    'market_price_history',
+    'market_events',
   ];
 
   const allTargets = Array.from(

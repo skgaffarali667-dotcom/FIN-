@@ -57,8 +57,22 @@ export const ReleasesManagerTable: React.FC<ReleasesManagerTableProps> = ({
     return true;
   });
 
-  const handleCopyHash = (id: string, hash: string) => {
-    navigator.clipboard.writeText(hash);
+  const handleCopyHash = async (id: string, hash: string) => {
+    try {
+      await navigator.clipboard.writeText(hash);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = hash;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   };

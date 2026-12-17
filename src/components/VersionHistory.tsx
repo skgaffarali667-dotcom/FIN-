@@ -27,7 +27,7 @@ export const VersionHistory: React.FC<VersionHistoryProps> = ({ releases }) => {
   });
 
   const handleCopyHash = (id: string, hash: string) => {
-    navigator.clipboard.writeText(hash);
+    navigator.clipboard?.writeText(hash).catch(() => {});
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   };
@@ -92,7 +92,7 @@ export const VersionHistory: React.FC<VersionHistoryProps> = ({ releases }) => {
                     {/* Release Identity */}
                     <div className="flex items-start gap-4">
                       <div className="w-10 h-10 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center font-bold text-xs font-mono shrink-0">
-                        v{release.version_name.split('.')[0]}
+                        v{(release.version_name || '0').split('.')[0]}
                       </div>
                       <div>
                         <div className="flex items-center gap-2">

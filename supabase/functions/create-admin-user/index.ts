@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import bcrypt from 'https://esm.sh/bcryptjs@2.4.3';
 
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   'https://fin-two-lac.vercel.app',
@@ -16,6 +17,9 @@ const PROTECTED_SUPER_ADMIN_ID = 'a2163b72-9f0a-4352-9472-b574858e500e';
 const PROTECTED_SUPER_ADMIN_EMAIL = 'skimraiali786@gmail.com';
 const MAX_SUB_ADMINS = 10;
 
+const SAFE_ADMIN_SELECT =
+  'id, identifier, full_name, role, permissions, is_active, created_by, created_at, updated_at';
+
 function buildCorsHeaders(req: Request): Record<string, string> {
   const origin = (req.headers.get('Origin') || '').trim();
   const extraOrigins = (Deno.env.get('ADMIN_ALLOWED_ORIGINS') || '')
@@ -31,7 +35,7 @@ function buildCorsHeaders(req: Request): Record<string, string> {
     'Access-Control-Allow-Origin': isTrusted ? origin : 'https://fin-two-lac.vercel.app',
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Vary': 'Origin',
+    Vary: 'Origin',
   };
 }
 
@@ -49,6 +53,7 @@ const PERMISSION_KEYS = [
   'referrals',
   'support',
   'reports',
+  'market_control',
   'apk_management',
   'settings',
   'sql_management',
@@ -64,6 +69,17 @@ function buildExplicitSubAdminPermissions(
   return result;
 }
 
+function hashPasswordServerSide(plainPassword: string): string {
+  return bcrypt.hashSync(plainPassword, 10);
+}
+
+function generateRandomBcryptPlaceholder(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  const randomSecret = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return bcrypt.hashSync(randomSecret, 10);
+}
+
 function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
   try {
     const parts = jwt.split('.');
@@ -74,6 +90,15 @@ function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function sanitizeAdminRow(row: Record<string, unknown>): Record<string, unknown> {
+  const {
+    password_hash: _pHash,
+    password: _pw,
+    ...safeAdminRow
+  } = row;
+  return safeAdminRow;
 }
 
 async function findAuthUserByEmail(
@@ -102,6 +127,74 @@ async function findAuthUserByEmail(
       return null;
     }
     page += 1;
+  }
+}
+
+async function countActiveSubAdmins(
+  serviceClient: ReturnType<typeof createClient>,
+  excludeId?: string
+): Promise<{ count: number; error: string | null }> {
+  let query = serviceClient
+    .from('admin_users')
+    .select('id', { count: 'exact', head: true })
+    .in('role', ['sub_admin', 'admin'])
+    .eq('is_active', true);
+
+  if (excludeId) {
+    query = query.neq('id', excludeId);
+  }
+
+  const { count, error } = await query;
+  if (error) {
+    return { count: 0, error: error.message };
+  }
+  return { count: count ?? 0, error: null };
+}
+
+async function revokeUserAuthSessions(
+  serviceClient: ReturnType<typeof createClient>,
+  targetUserId: string
+): Promise<void> {
+  try {
+    await (serviceClient.auth.admin as unknown as {
+      signOut: (uid: string, scope?: 'global' | 'local' | 'others') => Promise<unknown>;
+    }).signOut(targetUserId, 'global');
+  } catch {
+    // Non-blocking fallback when Auth session does not exist or admin signOut is unsupported
+  }
+}
+
+async function writeAuditLog(
+  serviceClient: ReturnType<typeof createClient>,
+  entry: {
+    adminEmail: string;
+    action: string;
+    targetId?: string;
+    details: string;
+    beforeData?: Record<string, unknown> | null;
+    afterData?: Record<string, unknown> | null;
+    result?: 'success' | 'error';
+    errorMessage?: string | null;
+  }
+): Promise<void> {
+  try {
+    await serviceClient.from('admin_activity_logs').insert([
+      {
+        admin_email: entry.adminEmail,
+        admin_role: 'super_admin',
+        action: entry.action,
+        module: 'admin_management',
+        target_id: entry.targetId || null,
+        details: entry.details,
+        before_data: entry.beforeData || null,
+        after_data: entry.afterData || null,
+        result: entry.result || 'success',
+        error_message: entry.errorMessage || null,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+  } catch {
+    // Non-blocking audit log hook
   }
 }
 
@@ -151,7 +244,7 @@ Deno.serve(async (req: Request) => {
   const verifiedAal = aalCheck?.currentLevel || jwtAal;
   if (verifiedAal !== 'aal2') {
     return jsonResponse(
-      { error: 'Forbidden: AAL2 Authenticator verification is required to create Sub Admin accounts.' },
+      { error: 'Forbidden: AAL2 Authenticator verification is required to manage Sub Admin accounts.' },
       403
     );
   }
@@ -193,17 +286,21 @@ Deno.serve(async (req: Request) => {
 
   if (!isSuperAdmin || explicitlyDisabled) {
     return jsonResponse(
-      { error: 'Forbidden: Only the active verified Super Admin can provision Sub Admin accounts.' },
+      { error: 'Forbidden: Only the active verified Super Admin can manage Sub Admin accounts.' },
       403
     );
   }
 
   let payload: {
+    action?: 'create' | 'update' | 'upsert' | 'toggle_status' | 'delete';
+    admin_id?: string;
     email?: string;
     full_name?: string;
     role?: string;
     permissions?: Record<string, unknown>;
     initial_password?: string;
+    new_password?: string;
+    is_active?: boolean;
   };
 
   try {
@@ -212,16 +309,358 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
   }
 
-  const rawRequestedRole = String(payload.role || 'sub_admin').trim().toLowerCase();
-  if (rawRequestedRole === 'super_admin') {
-    return jsonResponse(
-      {
-        error: 'Forbidden: Exactly one Super Admin is permitted. Creating a second Super Admin is prohibited.',
-        code: 'SUPER_ADMIN_SINGLETON',
-      },
-      403
-    );
+  const requestedAction =
+    payload.action === 'upsert'
+      ? payload.admin_id
+        ? 'update'
+        : 'create'
+      : payload.action || 'create';
+
+  // Reject any attempt to assign or promote to super_admin across all actions
+  if (payload.role !== undefined) {
+    const rawRequestedRole = String(payload.role || 'sub_admin').trim().toLowerCase();
+    if (rawRequestedRole === 'super_admin') {
+      return jsonResponse(
+        {
+          error:
+            'Forbidden: Exactly one Super Admin is permitted. Creating or promoting a second Super Admin is prohibited.',
+          code: 'SUPER_ADMIN_SINGLETON',
+        },
+        403
+      );
+    }
+    if (rawRequestedRole !== 'sub_admin' && rawRequestedRole !== 'admin') {
+      return jsonResponse(
+        { error: `Invalid role "${rawRequestedRole}". Only sub_admin accounts can be provisioned.` },
+        400
+      );
+    }
   }
+
+  // --------------------------------------------------------------------------
+  // ACTION: UPDATE SUB ADMIN
+  // --------------------------------------------------------------------------
+  if (requestedAction === 'update') {
+    const targetId = String(payload.admin_id || '').trim();
+    if (!targetId) {
+      return jsonResponse({ error: 'admin_id is required to update a Sub Admin.' }, 400);
+    }
+    if (targetId === PROTECTED_SUPER_ADMIN_ID || targetId === callerData.user.id) {
+      return jsonResponse(
+        { error: 'Forbidden: The protected Super Admin record cannot be modified.' },
+        403
+      );
+    }
+
+    const { data: existingRow, error: existingErr } = await serviceClient
+      .from('admin_users')
+      .select(SAFE_ADMIN_SELECT)
+      .eq('id', targetId)
+      .maybeSingle();
+
+    if (existingErr || !existingRow) {
+      return jsonResponse({ error: existingErr?.message || 'Sub Admin account not found.' }, 404);
+    }
+
+    const existingRole = String(existingRow.role || '').toLowerCase().trim();
+    const existingEmail = String(existingRow.identifier || '').toLowerCase().trim();
+    if (
+      existingRole === 'super_admin' ||
+      existingRow.id === PROTECTED_SUPER_ADMIN_ID ||
+      existingEmail === PROTECTED_SUPER_ADMIN_EMAIL
+    ) {
+      return jsonResponse(
+        { error: 'Forbidden: The protected Super Admin record cannot be modified.' },
+        403
+      );
+    }
+
+    const desiredActive =
+      typeof payload.is_active === 'boolean' ? payload.is_active : existingRow.is_active !== false;
+
+    if (existingRow.is_active === false && desiredActive === true) {
+      const capCheck = await countActiveSubAdmins(serviceClient, targetId);
+      if (capCheck.error) {
+        return jsonResponse(
+          { error: `Failed checking Sub Admin capacity: ${capCheck.error}` },
+          500
+        );
+      }
+      if (capCheck.count >= MAX_SUB_ADMINS) {
+        return jsonResponse(
+          {
+            error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} active Sub Admin accounts are allowed.`,
+            code: 'SUB_ADMIN_LIMIT_EXCEEDED',
+          },
+          409
+        );
+      }
+    }
+
+    const updateFields: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+    };
+    if (typeof payload.full_name === 'string' && payload.full_name.trim()) {
+      updateFields.full_name = payload.full_name.trim();
+    }
+    if (payload.role !== undefined) {
+      updateFields.role = String(payload.role).trim().toLowerCase() === 'admin' ? 'admin' : 'sub_admin';
+    }
+    if (payload.permissions !== undefined) {
+      updateFields.permissions = buildExplicitSubAdminPermissions(payload.permissions);
+    }
+    if (typeof payload.is_active === 'boolean') {
+      updateFields.is_active = payload.is_active;
+    }
+
+    let passwordUpdated = false;
+    const rawNewPassword =
+      typeof payload.new_password === 'string' && payload.new_password.length > 0
+        ? payload.new_password
+        : typeof payload.initial_password === 'string' && payload.initial_password.length > 0
+          ? payload.initial_password
+          : '';
+
+    if (rawNewPassword) {
+      if (rawNewPassword.length < 8) {
+        return jsonResponse({ error: 'New password must be at least 8 characters long.' }, 400);
+      }
+      const { error: authPwErr } = await serviceClient.auth.admin.updateUserById(targetId, {
+        password: rawNewPassword,
+        ...(updateFields.full_name
+          ? { user_metadata: { full_name: String(updateFields.full_name) } }
+          : {}),
+      });
+      if (authPwErr) {
+        return jsonResponse(
+          { error: `Failed updating Sub Admin password in Auth: ${authPwErr.message}` },
+          400
+        );
+      }
+      updateFields.password_hash = hashPasswordServerSide(rawNewPassword);
+      passwordUpdated = true;
+    } else if (updateFields.full_name) {
+      try {
+        await serviceClient.auth.admin.updateUserById(targetId, {
+          user_metadata: { full_name: String(updateFields.full_name) },
+        });
+      } catch {
+        // Non-fatal metadata sync
+      }
+    }
+
+    const { data: updatedRow, error: updErr } = await serviceClient
+      .from('admin_users')
+      .update(updateFields)
+      .eq('id', targetId)
+      .select(SAFE_ADMIN_SELECT)
+      .single();
+
+    if (updErr || !updatedRow) {
+      const msg = updErr?.message || 'Failed updating Sub Admin.';
+      if (/SUB_ADMIN_LIMIT_EXCEEDED|maximum 10/i.test(msg)) {
+        return jsonResponse(
+          {
+            error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} active Sub Admin accounts are allowed.`,
+            code: 'SUB_ADMIN_LIMIT_EXCEEDED',
+          },
+          409
+        );
+      }
+      return jsonResponse({ error: `Failed to update Sub Admin: ${msg}` }, 500);
+    }
+
+    if (desiredActive === false) {
+      await revokeUserAuthSessions(serviceClient, targetId);
+    }
+
+    const safeUpdated = sanitizeAdminRow(updatedRow as Record<string, unknown>);
+    await writeAuditLog(serviceClient, {
+      adminEmail: callerEmail,
+      action: 'update_admin_permissions',
+      targetId,
+      details: `Updated Sub Admin ${existingRow.identifier}`,
+      beforeData: sanitizeAdminRow(existingRow as Record<string, unknown>),
+      afterData: {
+        ...safeUpdated,
+        password_updated: passwordUpdated,
+      },
+    });
+
+    return jsonResponse({
+      action: 'update',
+      admin: safeUpdated,
+      password_updated: passwordUpdated,
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // ACTION: TOGGLE ACTIVE STATUS
+  // --------------------------------------------------------------------------
+  if (requestedAction === 'toggle_status') {
+    const targetId = String(payload.admin_id || '').trim();
+    if (!targetId || typeof payload.is_active !== 'boolean') {
+      return jsonResponse(
+        { error: 'admin_id and boolean is_active are required to toggle Sub Admin status.' },
+        400
+      );
+    }
+    if (targetId === PROTECTED_SUPER_ADMIN_ID || targetId === callerData.user.id) {
+      return jsonResponse(
+        { error: 'Forbidden: The protected Super Admin account status cannot be modified.' },
+        403
+      );
+    }
+
+    const { data: existingRow, error: existingErr } = await serviceClient
+      .from('admin_users')
+      .select(SAFE_ADMIN_SELECT)
+      .eq('id', targetId)
+      .maybeSingle();
+
+    if (existingErr || !existingRow) {
+      return jsonResponse({ error: existingErr?.message || 'Sub Admin account not found.' }, 404);
+    }
+    if (String(existingRow.role || '').toLowerCase().trim() === 'super_admin') {
+      return jsonResponse({ error: 'Forbidden: Super Admin status cannot be changed.' }, 403);
+    }
+
+    if (existingRow.is_active === false && payload.is_active === true) {
+      const capCheck = await countActiveSubAdmins(serviceClient, targetId);
+      if (capCheck.error) {
+        return jsonResponse(
+          { error: `Failed checking Sub Admin capacity: ${capCheck.error}` },
+          500
+        );
+      }
+      if (capCheck.count >= MAX_SUB_ADMINS) {
+        return jsonResponse(
+          {
+            error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} active Sub Admin accounts are allowed.`,
+            code: 'SUB_ADMIN_LIMIT_EXCEEDED',
+          },
+          409
+        );
+      }
+    }
+
+    const { data: updatedRow, error: toggleErr } = await serviceClient
+      .from('admin_users')
+      .update({
+        is_active: payload.is_active,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', targetId)
+      .select(SAFE_ADMIN_SELECT)
+      .single();
+
+    if (toggleErr || !updatedRow) {
+      const msg = toggleErr?.message || 'Failed toggling Sub Admin status.';
+      if (/SUB_ADMIN_LIMIT_EXCEEDED|maximum 10/i.test(msg)) {
+        return jsonResponse(
+          {
+            error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} active Sub Admin accounts are allowed.`,
+            code: 'SUB_ADMIN_LIMIT_EXCEEDED',
+          },
+          409
+        );
+      }
+      return jsonResponse({ error: `Failed updating Sub Admin status: ${msg}` }, 500);
+    }
+
+    if (!payload.is_active) {
+      await revokeUserAuthSessions(serviceClient, targetId);
+    }
+
+    const safeUpdated = sanitizeAdminRow(updatedRow as Record<string, unknown>);
+    await writeAuditLog(serviceClient, {
+      adminEmail: callerEmail,
+      action: payload.is_active ? 'enable_sub_admin' : 'disable_sub_admin',
+      targetId,
+      details: `${payload.is_active ? 'Activated' : 'Deactivated'} Sub Admin ${existingRow.identifier}`,
+      beforeData: { is_active: existingRow.is_active },
+      afterData: { is_active: payload.is_active },
+    });
+
+    return jsonResponse({
+      action: 'toggle_status',
+      admin: safeUpdated,
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // ACTION: DELETE SUB ADMIN (Preserves historical admin_activity_logs)
+  // --------------------------------------------------------------------------
+  if (requestedAction === 'delete') {
+    const targetId = String(payload.admin_id || '').trim();
+    if (!targetId) {
+      return jsonResponse({ error: 'admin_id is required to delete a Sub Admin.' }, 400);
+    }
+    if (targetId === PROTECTED_SUPER_ADMIN_ID || targetId === callerData.user.id) {
+      return jsonResponse(
+        { error: 'Forbidden: The protected Super Admin account cannot be deleted.' },
+        403
+      );
+    }
+
+    const { data: existingRow, error: existingErr } = await serviceClient
+      .from('admin_users')
+      .select(SAFE_ADMIN_SELECT)
+      .eq('id', targetId)
+      .maybeSingle();
+
+    if (existingErr || !existingRow) {
+      return jsonResponse({ error: existingErr?.message || 'Sub Admin account not found.' }, 404);
+    }
+    if (
+      String(existingRow.role || '').toLowerCase().trim() === 'super_admin' ||
+      existingRow.id === PROTECTED_SUPER_ADMIN_ID ||
+      String(existingRow.identifier || '').toLowerCase().trim() === PROTECTED_SUPER_ADMIN_EMAIL
+    ) {
+      return jsonResponse(
+        { error: 'Forbidden: Super Admin accounts cannot be deleted.' },
+        403
+      );
+    }
+
+    await revokeUserAuthSessions(serviceClient, targetId);
+
+    const { error: delErr } = await serviceClient.from('admin_users').delete().eq('id', targetId);
+    if (delErr) {
+      return jsonResponse({ error: `Failed to remove Sub Admin record: ${delErr.message}` }, 500);
+    }
+
+    // Best-effort cleanup of Supabase Auth user while preserving historical admin_activity_logs
+    let authDeleted = false;
+    try {
+      const { error: authDelErr } = await serviceClient.auth.admin.deleteUser(targetId);
+      authDeleted = !authDelErr;
+    } catch {
+      authDeleted = false;
+    }
+
+    await writeAuditLog(serviceClient, {
+      adminEmail: callerEmail,
+      action: 'delete_admin',
+      targetId,
+      details: `Deleted Sub Admin account ${existingRow.identifier} (historical audit logs preserved)`,
+      beforeData: sanitizeAdminRow(existingRow as Record<string, unknown>),
+      afterData: { deleted: true, auth_deleted: authDeleted },
+    });
+
+    return jsonResponse({
+      action: 'delete',
+      deleted: true,
+      id: targetId,
+      identifier: existingRow.identifier,
+      auth_deleted: authDeleted,
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // ACTION: CREATE SUB ADMIN
+  // --------------------------------------------------------------------------
+  const rawRequestedRole = String(payload.role || 'sub_admin').trim().toLowerCase();
   if (rawRequestedRole !== 'sub_admin' && rawRequestedRole !== 'admin') {
     return jsonResponse(
       { error: `Invalid role "${rawRequestedRole}". Only sub_admin accounts can be provisioned.` },
@@ -235,7 +674,8 @@ Deno.serve(async (req: Request) => {
   const cleanEmail = String(payload.email || '').trim().toLowerCase();
   const fullName = String(payload.full_name || cleanEmail.split('@')[0] || 'Sub Administrator').trim();
   const initialPassword =
-    typeof payload.initial_password === 'string' ? payload.initial_password.trim() : '';
+    typeof payload.initial_password === 'string' ? payload.initial_password : '';
+  const initialIsActive = payload.is_active !== false;
 
   if (!cleanEmail || !cleanEmail.includes('@')) {
     return jsonResponse({ error: 'Valid Sub Admin email address is required.' }, 400);
@@ -252,38 +692,32 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Initial password must be at least 8 characters.' }, 400);
   }
 
-  // 1. Check existing Super Admin integrity and Sub-Admin count cap (10 max)
-  //    BEFORE creating or mutating any Supabase Auth user.
-  //    PostgreSQL BEFORE INSERT trigger with pg_advisory_xact_lock guarantees atomic
-  //    concurrency safety across parallel calls; if a concurrent request hits 10 first,
-  //    the newly created Auth user below is immediately rolled back.
-  const { count: currentSubAdminCount, error: countErr } = await serviceClient
-    .from('admin_users')
-    .select('id', { count: 'exact', head: true })
-    .in('role', ['sub_admin', 'admin']);
-
-  if (countErr) {
-    return jsonResponse(
-      { error: `Failed checking Sub Admin capacity: ${countErr.message}` },
-      500
-    );
-  }
-
-  if ((currentSubAdminCount ?? 0) >= MAX_SUB_ADMINS) {
-    return jsonResponse(
-      {
-        error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} Sub Admin accounts are allowed.`,
-        code: 'SUB_ADMIN_LIMIT_EXCEEDED',
-      },
-      409
-    );
+  // 1. Check active Sub-Admin capacity (10 active max) BEFORE mutating Auth users
+  if (initialIsActive) {
+    const capCheck = await countActiveSubAdmins(serviceClient);
+    if (capCheck.error) {
+      return jsonResponse(
+        { error: `Failed checking Sub Admin capacity: ${capCheck.error}` },
+        500
+      );
+    }
+    if (capCheck.count >= MAX_SUB_ADMINS) {
+      return jsonResponse(
+        {
+          error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} active Sub Admin accounts are allowed.`,
+          code: 'SUB_ADMIN_LIMIT_EXCEEDED',
+        },
+        409
+      );
+    }
   }
 
   // 2. Check public.admin_users for duplicate identifier BEFORE Auth mutation
+  const escapedCleanEmail = cleanEmail.replace(/[\\%_]/g, (ch) => `\\${ch}`);
   const { data: existingAdmin, error: existingAdminErr } = await serviceClient
     .from('admin_users')
     .select('id, role')
-    .ilike('identifier', cleanEmail)
+    .ilike('identifier', escapedCleanEmail)
     .maybeSingle();
 
   if (existingAdminErr) {
@@ -308,6 +742,20 @@ Deno.serve(async (req: Request) => {
     const existingAuth = await findAuthUserByEmail(serviceClient, cleanEmail);
     if (existingAuth) {
       authUserId = existingAuth.id;
+      if (initialPassword && initialPassword.length >= 8) {
+        const { error: pwSyncErr } = await serviceClient.auth.admin.updateUserById(authUserId, {
+          password: initialPassword,
+          email_confirm: true,
+          user_metadata: { full_name: fullName },
+          app_metadata: { role: canonicalRole },
+        });
+        if (pwSyncErr) {
+          return jsonResponse(
+            { error: `Failed setting password for existing Auth user: ${pwSyncErr.message}` },
+            400
+          );
+        }
+      }
     } else {
       if (!initialPassword || initialPassword.length < 8) {
         return jsonResponse(
@@ -414,18 +862,23 @@ Deno.serve(async (req: Request) => {
     );
   }
 
+  // Server-side bcrypt password hash (never stored plaintext; never returned to client)
+  const serverPasswordHash = initialPassword
+    ? hashPasswordServerSide(initialPassword)
+    : generateRandomBcryptPlaceholder();
+
   // Every omitted permission explicitly defaults to false; apk_management is strictly false
   const normalizedPermissions = buildExplicitSubAdminPermissions(payload.permissions);
   const nowIso = new Date().toISOString();
 
-  // Live public.admin_users uses `password_hash` (never `password_has`); auth lives in Supabase Auth
+  // Derive created_by strictly from verified Super Admin JWT email
   const insertPayload: Record<string, unknown> = {
     id: authUserId,
     identifier: cleanEmail,
     full_name: fullName,
-    password_hash: 'supabase_auth_managed',
+    password_hash: serverPasswordHash,
     role: canonicalRole,
-    is_active: true,
+    is_active: initialIsActive,
     permissions: normalizedPermissions,
     created_by: callerEmail,
     created_at: nowIso,
@@ -436,16 +889,16 @@ Deno.serve(async (req: Request) => {
     const { data: insertedRow, error: insertErr } = await serviceClient
       .from('admin_users')
       .insert([insertPayload])
-      .select('id, identifier, full_name, role, permissions, is_active, created_by, created_at, updated_at')
+      .select(SAFE_ADMIN_SELECT)
       .single();
 
     if (insertErr || !insertedRow) {
       await rollbackAuthIfCreated();
       const errMsg = insertErr?.message || 'No row returned';
-      if (/SUB_ADMIN_LIMIT_EXCEEDED|maximum 10 sub admin/i.test(errMsg)) {
+      if (/SUB_ADMIN_LIMIT_EXCEEDED|maximum 10/i.test(errMsg)) {
         return jsonResponse(
           {
-            error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} Sub Admin accounts are allowed.`,
+            error: `Sub-Admin limit reached: Maximum ${MAX_SUB_ADMINS} active Sub Admin accounts are allowed.`,
             code: 'SUB_ADMIN_LIMIT_EXCEEDED',
           },
           409
@@ -469,10 +922,20 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: `Database insert failed: ${errMsg}` }, 500);
     }
 
-    const { password_hash: _pHash, password: _pw, ...safeAdminRow } =
-      insertedRow as Record<string, unknown>;
+    const safeAdminRow = sanitizeAdminRow(insertedRow as Record<string, unknown>);
+    await writeAuditLog(serviceClient, {
+      adminEmail: callerEmail,
+      action: 'create_admin',
+      targetId: authUserId,
+      details: `Provisioned ${canonicalRole} account for ${cleanEmail}`,
+      afterData: {
+        ...safeAdminRow,
+        auth_created: authCreated,
+      },
+    });
 
     return jsonResponse({
+      action: 'create',
       admin: safeAdminRow,
       auth_user_id: authUserId,
       auth_created: authCreated,

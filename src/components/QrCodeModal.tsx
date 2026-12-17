@@ -35,8 +35,22 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(downloadUrl);
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(downloadUrl);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = downloadUrl;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
