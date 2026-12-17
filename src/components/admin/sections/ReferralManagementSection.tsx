@@ -215,6 +215,7 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
       const table = (event as CustomEvent<{ table?: string }>).detail?.table;
       if (
         table === 'referrals' ||
+        table === 'users' ||
         table === 'fundora_users' ||
         table === 'payment_requests' ||
         table === 'referral_commissions' ||
@@ -780,7 +781,7 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
           <div>
             <span className="font-semibold block">
-              Unable to load user directory from public.fundora_users
+              Unable to load user directory from public.{usersDiagnostic?.tableProbed || 'users'}
             </span>
             <span className="font-mono text-[11px] text-rose-700">{usersDiagnostic.error}</span>
           </div>

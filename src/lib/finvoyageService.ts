@@ -50,8 +50,11 @@ import {
   buildNotificationInsertPayload,
   DEFAULT_CLEAN_APP_SETTINGS,
   DEFAULT_REFERRAL_COMMISSION_SETTINGS,
+  extractMissingColumnFromPgError,
+  isMissingColumnPgError,
   normalizeCampaignDate,
   normalizeSupportTicketReplyHistory,
+  normalizeUserIdKey,
   validateAppSettingsInput,
   validateReferralCommissionSettingsInput,
 } from './finvoyageDomainHelpers';
@@ -232,16 +235,21 @@ const SENSITIVE_COLUMNS_BLACKLIST = new Set([
 ]);
 
 const SAFE_FALLBACK_COLUMNS: Record<string, string[]> = {
+  users: [
+    'id',
+    'mobile',
+    'full_name',
+    'referred_by',
+    'is_active',
+    'total_earning',
+    'role',
+    'created_at',
+  ],
   fundora_users: [
     'id',
     'mobile',
     'full_name',
-    'referral_code',
     'referred_by',
-    'referred_by_user_id',
-    'is_root_user',
-    'is_legacy_user',
-    'referral_status',
     'is_active',
     'total_earning',
     'role',
@@ -285,7 +293,12 @@ export async function inspectPostgrestOpenApiFull(forceRefresh = false): Promise
 }> {
   const config = getSupabaseConfig();
   if (!config.url || !config.anonKey) {
+    cachedOpenApiFull = null;
     return { ok: false, tables: [], rpcs: [] };
+  }
+
+  if (forceRefresh) {
+    cachedOpenApiFull = null;
   }
 
   if (
@@ -433,10 +446,10 @@ interface DirectQueryResult<T> {
   statusCode?: string;
 }
 
-async function queryExactTable<T>(
+export async function queryExactTable<T>(
   tableName: string,
   transformRow: (row: any) => T,
-  options?: { orderCol?: string; ascending?: boolean; limit?: number }
+  options?: { orderCol?: string; ascending?: boolean; limit?: number; fetchAll?: boolean }
 ): Promise<DirectQueryResult<T>> {
   const supabase = getSupabase();
   if (!supabase) {
@@ -451,7 +464,10 @@ async function queryExactTable<T>(
   }
 
   try {
-    const tableInfo = await getExposedTableInfo(tableName);
+    let tableInfo = await getExposedTableInfo(tableName);
+    if (tableInfo.checked && !tableInfo.exists) {
+      tableInfo = await getExposedTableInfo(tableName, true);
+    }
     if (tableInfo.checked && !tableInfo.exists) {
       return {
         data: [],
@@ -464,22 +480,81 @@ async function queryExactTable<T>(
       };
     }
 
-    const safeSelect = buildSafeSelectClause(tableName, tableInfo.columns);
-    let q = supabase.from(tableName).select(safeSelect).limit(options?.limit ?? 500);
-    if (
-      options?.orderCol &&
-      (tableInfo.columns.length === 0 || tableInfo.columns.includes(options.orderCol))
-    ) {
-      q = q.order(options.orderCol, { ascending: options.ascending ?? false });
+    const safeColumnsFromOpenApi = tableInfo.columns.filter(
+      c => !SENSITIVE_COLUMNS_BLACKLIST.has(c.toLowerCase())
+    );
+    let selectedCols: string[] | null =
+      safeColumnsFromOpenApi.length > 0
+        ? [...safeColumnsFromOpenApi]
+        : SAFE_FALLBACK_COLUMNS[tableName]
+        ? [...SAFE_FALLBACK_COLUMNS[tableName]]
+        : null;
+
+    const droppedCols = new Set<string>();
+    const pageLimit = options?.limit ?? 500;
+
+    let data: any[] | null = null;
+    let error: any = null;
+    let status = 200;
+    let totalCount: number | null = null;
+
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const selectClause =
+        selectedCols && selectedCols.length > 0
+          ? selectedCols.join(', ')
+          : buildSafeSelectClause(tableName, tableInfo.columns);
+
+      let q = supabase
+        .from(tableName)
+        .select(selectClause, { count: 'exact' })
+        .limit(pageLimit);
+
+      if (
+        options?.orderCol &&
+        !droppedCols.has(options.orderCol) &&
+        (tableInfo.columns.length === 0 || tableInfo.columns.includes(options.orderCol))
+      ) {
+        q = q.order(options.orderCol, { ascending: options.ascending ?? false });
+      }
+
+      const res = await q;
+      data = res.data as any[] | null;
+      error = res.error;
+      status = res.status;
+      totalCount = typeof res.count === 'number' ? res.count : null;
+
+      if (!error) break;
+
+      if (isMissingColumnPgError(error.code, error.message)) {
+        const missingCol = extractMissingColumnFromPgError(error.message);
+        if (missingCol && !droppedCols.has(missingCol)) {
+          droppedCols.add(missingCol);
+          if (selectedCols) {
+            const nextCols = selectedCols.filter(c => c.toLowerCase() !== missingCol.toLowerCase());
+            if (nextCols.length > 0) {
+              selectedCols = nextCols;
+              continue;
+            }
+            if (!droppedCols.has('id')) {
+              selectedCols = ['id'];
+              continue;
+            }
+          } else if (options?.orderCol && options.orderCol.toLowerCase() === missingCol.toLowerCase()) {
+            continue;
+          }
+        }
+      }
+      break;
     }
-    const { data, error, status } = await q;
 
     if (error) {
-      const isMissing =
-        error.code === '42P01' ||
-        error.code === 'PGRST205' ||
-        error.message?.includes('does not exist') ||
-        error.message?.includes('schema cache');
+      const isMissingCol = isMissingColumnPgError(error.code, error.message);
+      const isMissingTable =
+        !isMissingCol &&
+        (error.code === '42P01' ||
+          error.code === 'PGRST205' ||
+          /relation\s+.*\s+does not exist|could not find the table/i.test(error.message || '') ||
+          error.message?.includes('schema cache'));
       const isRls =
         error.code === '42501' ||
         error.message?.toLowerCase().includes('policy') ||
@@ -492,7 +567,9 @@ async function queryExactTable<T>(
 
       if (isInvalidPath) {
         detailedError = `Endpoint Error 404: "Invalid path specified in request URL". Root cause: /rest/v1 was duplicated in request path.`;
-      } else if (isMissing) {
+      } else if (isMissingCol) {
+        detailedError = `Column mismatch on public.${tableName} (${error.code || '42703'}): ${error.message}`;
+      } else if (isMissingTable) {
         detailedError = `Table public.${tableName} does not exist or is not exposed in PostgREST schema cache (${error.code || 'PGRST205'}).`;
       } else if (isRls) {
         detailedError = `Row-Level Security (RLS) denied SELECT access to public.${tableName} for the current role.`;
@@ -510,13 +587,51 @@ async function queryExactTable<T>(
     }
 
     if (Array.isArray(data)) {
-      const columns = data.length > 0 ? Object.keys(data[0]) : [];
-      const transformed = data.map(transformRow);
+      const allRows = [...data];
+      if (
+        options?.fetchAll &&
+        totalCount !== null &&
+        allRows.length > 0 &&
+        allRows.length < totalCount &&
+        allRows.length < 10000
+      ) {
+        const selectClause =
+          selectedCols && selectedCols.length > 0
+            ? selectedCols.join(', ')
+            : buildSafeSelectClause(tableName, tableInfo.columns);
+        let offset = allRows.length;
+        const maxCap = Math.min(totalCount, 10000);
+        while (offset < maxCap) {
+          let pageQ = supabase
+            .from(tableName)
+            .select(selectClause)
+            .range(offset, Math.min(offset + pageLimit - 1, maxCap - 1));
+          if (
+            options?.orderCol &&
+            !droppedCols.has(options.orderCol) &&
+            (tableInfo.columns.length === 0 || tableInfo.columns.includes(options.orderCol))
+          ) {
+            pageQ = pageQ.order(options.orderCol, { ascending: options.ascending ?? false });
+          }
+          const pageRes = await pageQ;
+          if (pageRes.error || !Array.isArray(pageRes.data) || pageRes.data.length === 0) {
+            break;
+          }
+          allRows.push(...pageRes.data);
+          offset += pageRes.data.length;
+        }
+      }
+
+      const columns =
+        allRows.length > 0
+          ? Object.keys(allRows[0]).filter(c => !SENSITIVE_COLUMNS_BLACKLIST.has(c.toLowerCase()))
+          : safeColumnsFromOpenApi;
+      const transformed = allRows.map(transformRow);
       return {
         data: transformed,
         tableName,
         detectedColumns: columns,
-        rowCount: data.length,
+        rowCount: totalCount !== null && totalCount > allRows.length ? totalCount : allRows.length,
         error: null,
         httpStatus: status,
       };
@@ -1474,7 +1589,7 @@ export async function resetSubAdminMfa(
 }
 
 // ====================================================================
-// 1. USER MANAGEMENT (Exact base table: public.fundora_users)
+// 1. USER MANAGEMENT (Exact base table: public.users)
 // ====================================================================
 
 function mapRawUserRow(row: any): {
@@ -1482,9 +1597,9 @@ function mapRawUserRow(row: any): {
   matchedCol: string | null;
   explicitOnline: boolean;
 } {
-  const rawId = String(row.id || row.user_id || row.userId || row._id || '');
+  const rawId = String(row.id ?? row.user_id ?? row.userId ?? row._id ?? '');
   const fullName =
-    row.name || row.full_name || row.username || row.user_name || row.display_name || 'Registered User';
+    row.full_name || row.name || row.username || row.user_name || row.display_name || 'Registered User';
   const phone = String(row.mobile || row.phone || row.mobile_number || row.phone_number || row.contact || '');
   const email = String(row.email || row.user_email || '');
 
@@ -1602,8 +1717,8 @@ function mapRawUserRow(row: any): {
   };
 }
 
-const USER_TABLE_CANDIDATES = ['fundora_users'];
-let activeResolvedUsersTable = 'fundora_users';
+const USER_TABLE_CANDIDATES = ['users', 'fundora_users'];
+let activeResolvedUsersTable = 'users';
 
 export function getResolvedUsersTable(): string {
   return activeResolvedUsersTable;
@@ -1617,32 +1732,39 @@ export async function fetchUsersWithDiagnostics(): Promise<FeatureQueryResult<Us
       data: [],
       status: 'unconfigured',
       error: 'Supabase URL or Anon Key is missing. Configure Supabase in the Supabase Setup tab.',
-      tableProbed: 'fundora_users',
+      tableProbed: 'users',
       rowCount: 0,
       detectedColumns: [],
       queryDurationMs: 0,
     };
   }
 
-  const fullSchema = await inspectPostgrestOpenApiFull();
-  const exposedSet = new Set(fullSchema.tables.map(t => t.name));
+  let fullSchema = await inspectPostgrestOpenApiFull();
+  let exposedSet = new Set(fullSchema.tables.map(t => t.name));
 
   let tablesToTry = USER_TABLE_CANDIDATES;
   if (fullSchema.ok) {
-    const present = USER_TABLE_CANDIDATES.filter(t => exposedSet.has(t));
+    let present = USER_TABLE_CANDIDATES.filter(t => exposedSet.has(t));
     if (present.length === 0) {
+      fullSchema = await inspectPostgrestOpenApiFull(true);
+      exposedSet = new Set(fullSchema.tables.map(t => t.name));
+      present = USER_TABLE_CANDIDATES.filter(t => exposedSet.has(t));
+    }
+    if (fullSchema.ok && present.length === 0) {
       return {
         data: [],
         status: 'error',
-        error: 'PGRST205: public.fundora_users base table was not found in live schema.',
-        tableProbed: 'fundora_users',
+        error: 'PGRST205: public.users base table was not found in live schema.',
+        tableProbed: 'users',
         rowCount: 0,
         detectedColumns: [],
         httpStatus: 404,
         queryDurationMs: Date.now() - startTime,
       };
     }
-    tablesToTry = present;
+    if (present.length > 0) {
+      tablesToTry = present;
+    }
   }
 
   let chosenResult: DirectQueryResult<UserProfile> | null = null;
@@ -1652,12 +1774,16 @@ export async function fetchUsersWithDiagnostics(): Promise<FeatureQueryResult<Us
   for (const tbl of tablesToTry) {
     let hbCol: string | null = null;
     let boolOnline = 0;
-    const res = await queryExactTable<UserProfile>(tbl, (row: any) => {
-      const mapped = mapRawUserRow(row);
-      if (mapped.matchedCol && !hbCol) hbCol = mapped.matchedCol;
-      if (mapped.explicitOnline) boolOnline++;
-      return mapped.profile;
-    });
+    const res = await queryExactTable<UserProfile>(
+      tbl,
+      (row: any) => {
+        const mapped = mapRawUserRow(row);
+        if (mapped.matchedCol && !hbCol) hbCol = mapped.matchedCol;
+        if (mapped.explicitOnline) boolOnline++;
+        return mapped.profile;
+      },
+      { orderCol: 'created_at', ascending: false, limit: 1000, fetchAll: true }
+    );
 
     if (!res.error) {
       if (!chosenResult || (chosenResult.rowCount === 0 && res.rowCount > 0)) {
@@ -1715,7 +1841,7 @@ let cachedPresenceBackoff: { url: string; until: number; reason: string } | null
 /**
  * Lightweight polling snapshot to refresh live online & active presence
  * safely: checks OpenAPI columns FIRST so missing last_active_at / last_login_at
- * NEVER triggers repeated 42703 Postgres errors every 3 seconds.
+ * NEVER triggers repeated 42703 Postgres errors every 5 seconds.
  */
 export async function fetchOnlineUserPresenceSnapshot(): Promise<{
   onlineUserIds: Set<string>;
@@ -1743,8 +1869,20 @@ export async function fetchOnlineUserPresenceSnapshot(): Promise<{
   }
 
   try {
-    const targetTable = activeResolvedUsersTable || 'fundora_users';
-    const tableInfo = await getExposedTableInfo(targetTable);
+    let targetTable = activeResolvedUsersTable || 'users';
+    let tableInfo = await getExposedTableInfo(targetTable);
+
+    if (tableInfo.checked && !tableInfo.exists) {
+      const altTable = USER_TABLE_CANDIDATES.find(t => t !== targetTable);
+      if (altTable) {
+        const altInfo = await getExposedTableInfo(altTable);
+        if (altInfo.checked && altInfo.exists) {
+          targetTable = altTable;
+          tableInfo = altInfo;
+          activeResolvedUsersTable = altTable;
+        }
+      }
+    }
 
     if (tableInfo.checked && !tableInfo.exists) {
       const reason = `Table public.${targetTable} not found in schema.`;
@@ -1753,24 +1891,24 @@ export async function fetchOnlineUserPresenceSnapshot(): Promise<{
     }
 
     const availableCols = tableInfo.columns;
-    const heartbeatColsToSelect =
-      availableCols.length > 0
-        ? HEARTBEAT_COLUMNS.filter(c => availableCols.includes(c))
-        : ['last_active_at', 'last_login_at', 'updated_at'];
-    const boolColsToSelect =
-      availableCols.length > 0
-        ? ['is_online', 'online', 'is_blocked', 'is_deactivated'].filter(c => availableCols.includes(c))
-        : ['is_blocked'];
+    if (!tableInfo.checked || availableCols.length === 0) {
+      const reason = `Presence schema check skipped until public.${targetTable} columns are verified in OpenAPI.`;
+      cachedPresenceBackoff = { url: config.url, until: Date.now() + 30000, reason };
+      return { onlineUserIds: new Set(), lastActiveMap: new Map(), unsupported: true, error: reason };
+    }
+
+    const heartbeatColsToSelect = HEARTBEAT_COLUMNS.filter(c => availableCols.includes(c));
+    const boolColsToSelect = ['is_online', 'online', 'is_blocked', 'is_deactivated', 'is_active'].filter(c =>
+      availableCols.includes(c)
+    );
 
     const idCol = availableCols.includes('id')
       ? 'id'
       : availableCols.includes('user_id')
       ? 'user_id'
-      : 'id';
+      : availableCols[0];
 
     if (
-      tableInfo.checked &&
-      availableCols.length > 0 &&
       heartbeatColsToSelect.length === 0 &&
       !boolColsToSelect.includes('is_online') &&
       !boolColsToSelect.includes('online')
@@ -1793,7 +1931,7 @@ export async function fetchOnlineUserPresenceSnapshot(): Promise<{
 
     if (error || !Array.isArray(data)) {
       const msg = error?.message || 'Presence fetch skipped';
-      // Back off 60s on schema/RLS errors so 3s loop never floods Postgres logs
+      // Back off 60s on schema/RLS errors so loop never floods Postgres logs
       cachedPresenceBackoff = { url: config.url, until: Date.now() + 60000, reason: msg };
       return {
         onlineUserIds: new Set(),
@@ -1809,7 +1947,7 @@ export async function fetchOnlineUserPresenceSnapshot(): Promise<{
 
     for (const row of data as any[]) {
       const uid = String(row[idCol] || row.id || '');
-      if (!uid || row.is_blocked || row.is_deactivated) continue;
+      if (!uid || row.is_blocked || row.is_deactivated || row.is_active === false) continue;
 
       let rawTs: unknown = null;
       for (const col of heartbeatColsToSelect) {
@@ -1843,11 +1981,11 @@ export async function toggleUserBlockStatus(userId: string, shouldBlock: boolean
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client not connected');
 
-  const targetTable = activeResolvedUsersTable || 'fundora_users';
+  const targetTable = activeResolvedUsersTable || 'users';
   const tableInfo = await getExposedTableInfo(targetTable);
   if (tableInfo.checked && !tableInfo.columns.includes('is_blocked')) {
     throw new Error(
-      `Column "is_blocked" is missing on public.${targetTable}. Run Migration 01 before suspending or unblocking users (is_active fallback disabled).`
+      `Column "is_blocked" is not present on public.${targetTable}. Run the user lifecycle migration before suspending or unblocking users.`
     );
   }
 
@@ -1885,21 +2023,35 @@ export async function toggleUserDeactivation(userId: string, deactivate: boolean
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client not connected');
 
-  const targetTable = activeResolvedUsersTable || 'fundora_users';
+  const targetTable = activeResolvedUsersTable || 'users';
   const tableInfo = await getExposedTableInfo(targetTable);
-  if (tableInfo.checked && !tableInfo.columns.includes('is_deactivated')) {
+  const hasIsDeactivated = !tableInfo.checked || tableInfo.columns.includes('is_deactivated');
+  const hasIsActive = tableInfo.columns.includes('is_active');
+
+  if (tableInfo.checked && !hasIsDeactivated && !hasIsActive) {
     throw new Error(
-      `Column "is_deactivated" is missing on public.${targetTable}. Apply Migration 01 before deactivating or reactivating users (is_active fallback disabled).`
+      `Neither "is_deactivated" nor "is_active" column is present on public.${targetTable}.`
     );
   }
 
+  const selectCols = ['id'];
+  if (hasIsDeactivated) selectCols.push('is_deactivated');
+  if (hasIsActive) selectCols.push('is_active');
+
   const { data: beforeRow } = await supabase
     .from(targetTable)
-    .select('id, is_deactivated')
+    .select(selectCols.join(', '))
     .eq('id', userId)
     .maybeSingle();
+  const beforeObj = (beforeRow as unknown as Record<string, any> | null) || null;
 
-  const payload: Record<string, any> = { is_deactivated: deactivate };
+  const payload: Record<string, any> = {};
+  if (hasIsDeactivated) {
+    payload.is_deactivated = deactivate;
+  }
+  if (hasIsActive) {
+    payload.is_active = !deactivate;
+  }
   if (tableInfo.columns.length === 0 || tableInfo.columns.includes('updated_at')) {
     payload.updated_at = new Date().toISOString();
   }
@@ -1918,7 +2070,12 @@ export async function toggleUserDeactivation(userId: string, deactivate: boolean
     module: 'users',
     targetId: userId,
     details: `${deactivate ? 'Deactivated' : 'Reactivated'} user account ${userId} (user preserved, never deleted)`,
-    beforeData: beforeRow ? { is_deactivated: beforeRow.is_deactivated } : null,
+    beforeData: beforeObj
+      ? {
+          ...(hasIsDeactivated ? { is_deactivated: beforeObj.is_deactivated } : {}),
+          ...(hasIsActive ? { is_active: beforeObj.is_active } : {}),
+        }
+      : null,
     afterData: filtered,
   });
 }
@@ -1929,7 +2086,7 @@ export async function updateUserAdminNotes(userId: string, notes: string): Promi
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client not connected');
 
-  const targetTable = activeResolvedUsersTable || 'fundora_users';
+  const targetTable = activeResolvedUsersTable || 'users';
   const { filtered, knownColumns } = await filterPayloadToExistingColumns(targetTable, {
     admin_notes: notes.trim(),
     updated_at: new Date().toISOString(),
@@ -1937,7 +2094,7 @@ export async function updateUserAdminNotes(userId: string, notes: string): Promi
 
   if (knownColumns.length > 0 && !('admin_notes' in filtered)) {
     throw new Error(
-      `Column "admin_notes" is not yet present on public.${targetTable}. Run the Master SQL Migration in Database Setup to enable persistent user admin notes.`
+      `Column "admin_notes" is not yet present on public.${targetTable}.`
     );
   }
 
@@ -1951,7 +2108,7 @@ export async function updateUserAdminNotes(userId: string, notes: string): Promi
 
   if (error) {
     throw new Error(
-      `Failed to save admin notes on public.${targetTable}: ${error.message}. Apply SQL migration if admin_notes column is pending.`
+      `Failed to save admin notes on public.${targetTable}: ${error.message}.`
     );
   }
 
@@ -3274,7 +3431,13 @@ export async function fetchWalletLedgerWithDiagnostics(
       q = q.order('created_at', { ascending: false });
     }
     if (userId) {
-      q = q.eq('user_id', userId);
+      const normKey = normalizeUserIdKey(userId);
+      const idCandidates = Array.from(
+        new Set(
+          [userId.trim(), normKey, normKey ? `FV-${normKey}` : ''].filter(Boolean)
+        )
+      );
+      q = idCandidates.length > 1 ? q.in('user_id', idCandidates) : q.eq('user_id', userId);
     }
 
     const { data, error, status } = await q;
@@ -4267,12 +4430,15 @@ export async function sendAppNotification(
         'Cannot verify targeted notification schema (OpenAPI inspection failed). Targeted audiences are blocked to prevent misrouted notifications.'
       );
     }
-    const fuSchema = fullSchema.tables.find(t => t.name === 'fundora_users');
+    const fuSchema =
+      fullSchema.tables.find(t => t.name === 'users') ||
+      fullSchema.tables.find(t => t.name === 'fundora_users');
     const hasAuthUserMapping = Boolean(fuSchema?.columns.includes('auth_user_id'));
     const hasTargetRpc = fullSchema.rpcs.includes('get_notification_target_tokens');
     if (!hasAuthUserMapping || !hasTargetRpc) {
+      const usersTblName = fuSchema?.name || 'users';
       throw new Error(
-        'Targeted push delivery is unavailable until fundora_users.auth_user_id (BIGINT id -> auth.uid() UUID mapping) and get_notification_target_tokens() are deployed. Use "All Users" broadcast or run the Notification SQL migration first.'
+        `Targeted push delivery is unavailable until ${usersTblName}.auth_user_id (id -> auth.uid() UUID mapping) and get_notification_target_tokens() are deployed. Use "All Users" broadcast or run the Notification SQL migration first.`
       );
     }
 
@@ -4558,8 +4724,8 @@ const MASTER_SCHEMA_REQUIREMENTS: {
   expectedColumns: string[];
 }[] = [
   {
-    table: 'fundora_users',
-    purpose: 'Core APK user profiles (BIGINT id, mobile), total_earning & additive wallet_balance',
+    table: 'users',
+    purpose: 'Core APK user profiles (id, mobile/phone, full_name/name), total_earning & wallet_balance',
     expectedColumns: [
       'id',
       'mobile',
@@ -4792,23 +4958,26 @@ export async function inspectFullSystemSchema(): Promise<FullSchemaInspectionRep
 
     try {
       const openApiCols = openApiMatch?.columns || [];
+      const countCol = openApiCols.includes('id') ? 'id' : openApiCols[0] || 'id';
       const useHeadCount = openApiCols.length > 0;
       const { error, count } = useHeadCount
-        ? await supabase.from(req.table).select('id', { count: 'exact', head: true })
+        ? await supabase.from(req.table).select(countCol, { count: 'exact', head: true })
         : await supabase.from(req.table).select(buildSafeSelectClause(req.table, openApiCols), { count: 'exact' }).limit(1);
 
       if (error) {
+        const isMissingCol = isMissingColumnPgError(error.code, error.message);
         const isMissing =
-          error.code === '42P01' ||
-          error.code === 'PGRST205' ||
-          error.message.includes('schema cache') ||
-          error.message.includes('does not exist');
+          !isMissingCol &&
+          (error.code === '42P01' ||
+            error.code === 'PGRST205' ||
+            error.message.includes('schema cache') ||
+            /relation\s+.*\s+does not exist|could not find the table/i.test(error.message));
         const isRls = error.code === '42501' || error.message.toLowerCase().includes('policy');
         const cols = openApiMatch?.columns || [];
         report.requirements.push({
           table: req.table,
           purpose: req.purpose,
-          status: isMissing ? 'missing' : isRls ? 'rls_denied' : 'missing',
+          status: isMissingCol ? 'partial' : isMissing ? 'missing' : isRls ? 'rls_denied' : 'missing',
           existingColumns: cols,
           missingColumns: req.expectedColumns.filter(c => !cols.includes(c)),
           rowCount: 0,
@@ -5006,17 +5175,20 @@ export async function auditDatabaseSchema(): Promise<DatabaseAuditReport> {
     try {
       const openApiCols =
         openApiDiscoveredTables.find(t => t.name === tableName)?.columns || [];
+      const countCol = openApiCols.includes('id') ? 'id' : openApiCols[0] || 'id';
       const useHeadCount = openApiCols.length > 0;
       const { data, error, count } = useHeadCount
-        ? await supabase.from(tableName).select('id', { count: 'exact', head: true })
+        ? await supabase.from(tableName).select(countCol, { count: 'exact', head: true })
         : await supabase.from(tableName).select(buildSafeSelectClause(tableName, openApiCols), { count: 'exact' }).limit(1);
 
       if (error) {
+        const isMissingCol = isMissingColumnPgError(error.code, error.message);
         if (
-          error.code === '42P01' ||
-          error.code === 'PGRST205' ||
-          error.message.includes('does not exist') ||
-          error.message.includes('schema cache')
+          !isMissingCol &&
+          (error.code === '42P01' ||
+            error.code === 'PGRST205' ||
+            /relation\s+.*\s+does not exist|could not find the table/i.test(error.message) ||
+            error.message.includes('schema cache'))
         ) {
           report.tables.push({
             name: tableName,

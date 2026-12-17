@@ -610,7 +610,7 @@ export const ApkVersionManagementSection: React.FC<ApkVersionManagementSectionPr
                 <strong>Preserved Production Tables:</strong>{' '}
                 {inspection?.existingTables.length
                   ? `${inspection.existingTables.map(t => `public.${t}`).join(', ')} will NOT be dropped, reset, or altered.`
-                  : 'public.fundora_users, public.fundora_bookings, public.fundora_winners, public.fundora_withdrawals, wallets, and payments are completely untouched.'}
+                  : 'public.users, public.fundora_bookings, public.fundora_winners, public.fundora_withdrawals, wallets, and payments are completely untouched.'}
               </li>
               <li>
                 <strong>Security Enforcement:</strong> Only verified Super Admins (<code className="font-mono">public.is_super_admin()</code>) can upload, publish, update, or delete releases. Authenticated users and Android clients can only read published releases.

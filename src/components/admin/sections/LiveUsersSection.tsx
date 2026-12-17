@@ -43,7 +43,10 @@ import {
   fetchWalletLedgerWithDiagnostics,
   fetchReferralsWithDiagnostics,
 } from '../../../lib/finvoyageService';
-import { countUserReferralsFromRecords } from '../../../lib/finvoyageDomainHelpers';
+import {
+  countUserReferralsFromRecords,
+  doesRecordMatchUser,
+} from '../../../lib/finvoyageDomainHelpers';
 
 interface LiveUsersSectionProps {
   users: UserProfile[];
@@ -206,19 +209,13 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
 
   const countUserMetrics = (user: UserProfile) => {
     const uDeposits = transactions.filter(
-      t =>
-        (t.type === 'deposit' || t.type === 'booking') &&
-        (t.user_id === user.id || (user.phone && t.user_phone === user.phone))
+      t => (t.type === 'deposit' || t.type === 'booking') && doesRecordMatchUser(user, t)
     );
     const uWithdrawals = transactions.filter(
-      t =>
-        t.type === 'withdrawal' &&
-        (t.user_id === user.id || (user.phone && t.user_phone === user.phone))
+      t => t.type === 'withdrawal' && doesRecordMatchUser(user, t)
     );
     const uSeats = seats.filter(
-      s =>
-        s.status !== 'cancelled' &&
-        (s.user_id === user.id || (user.phone && s.user_phone === user.phone))
+      s => s.status !== 'cancelled' && doesRecordMatchUser(user, s)
     );
 
     const uRefs: number | null = referralsTableReady
@@ -347,19 +344,12 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
 
   const selectedUserBookings = selectedUserForView
     ? seats.filter(
-        s =>
-          s.status !== 'cancelled' &&
-          (s.user_id === selectedUserForView.id ||
-            (selectedUserForView.phone && s.user_phone === selectedUserForView.phone))
+        s => s.status !== 'cancelled' && doesRecordMatchUser(selectedUserForView, s)
       )
     : [];
 
   const selectedUserTransactions = selectedUserForView
-    ? transactions.filter(
-        t =>
-          t.user_id === selectedUserForView.id ||
-          (selectedUserForView.phone && t.user_phone === selectedUserForView.phone)
-      )
+    ? transactions.filter(t => doesRecordMatchUser(selectedUserForView, t))
     : [];
 
   return (
@@ -373,7 +363,7 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
               <h2 className="text-lg font-bold text-slate-900">Live User Lifecycle &amp; Profile Management</h2>
             </div>
             <p className="text-xs text-slate-500">
-              Real Android APK users (<code className="font-mono text-blue-700 font-semibold">public.{usersDiagnostic?.tableProbed || 'fundora_users'}</code>) with presence tracking, 30-day activity tracking, notes, and safe deactivation.
+              Real Android APK users (<code className="font-mono text-blue-700 font-semibold">public.{usersDiagnostic?.tableProbed || 'users'}</code>) with presence tracking, 30-day activity tracking, notes, and safe deactivation.
             </p>
           </div>
 
@@ -462,7 +452,7 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
         <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-900 flex items-start gap-2.5">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <span>
-            {presenceNote || 'Presence heartbeat columns (last_active_at / is_online) are not yet deployed on fundora_users.'}
+            {presenceNote || `Presence heartbeat columns (last_active_at / is_online) are not yet deployed on ${usersDiagnostic?.tableProbed || 'users'}.`}
           </span>
         </div>
       )}
@@ -513,7 +503,7 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                       <p className="text-sm font-semibold text-slate-700">No matching users found</p>
                       <p className="text-xs text-slate-400 max-w-md">
                         {users.length === 0
-                          ? `The public.${usersDiagnostic?.tableProbed || 'fundora_users'} table returned 0 records.`
+                          ? `The public.${usersDiagnostic?.tableProbed || 'users'} table returned 0 records.`
                           : 'Try adjusting your search or activity filter.'}
                       </p>
                     </div>
@@ -1032,7 +1022,7 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                 : confirmAction.kind === 'activate'
                 ? `Reactivating ${confirmAction.user.full_name || confirmAction.user.id} restores standard APK login access.`
                 : confirmAction.kind === 'suspend'
-                ? `Suspending ${confirmAction.user.full_name || confirmAction.user.id} flags is_blocked = true immediately in public.${usersDiagnostic?.tableProbed || 'fundora_users'}.`
+                ? `Suspending ${confirmAction.user.full_name || confirmAction.user.id} flags is_blocked = true immediately in public.${usersDiagnostic?.tableProbed || 'users'}.`
                 : `Restoring ${confirmAction.user.full_name || confirmAction.user.id} clears the suspension lock.`}
             </p>
             <div className="flex justify-end gap-2">

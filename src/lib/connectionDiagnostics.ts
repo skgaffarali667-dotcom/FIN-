@@ -46,7 +46,7 @@ const REQUIRED_ATOMIC_RPCS = [
   'publish_monthly_winner',
 ];
 
-async function runRealtimeChannelProbe(): Promise<{
+async function runRealtimeChannelProbe(timeoutMs: number = 5000): Promise<{
   status: DiagnosticCheckStatus;
   detail: string;
   durationMs: number;
@@ -69,7 +69,7 @@ async function runRealtimeChannelProbe(): Promise<{
     const finish = (status: DiagnosticCheckStatus, detail: string) => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
       try {
         supabase.removeChannel(channel);
       } catch {
@@ -78,12 +78,12 @@ async function runRealtimeChannelProbe(): Promise<{
       resolve({ status, detail, durationMs: Date.now() - start });
     };
 
-    const timer = window.setTimeout(() => {
+    const timer = globalThis.setTimeout(() => {
       finish(
         'WARN',
         'Realtime WebSocket handshake timed out after 5s (channel did not reach SUBSCRIBED).'
       );
-    }, 5000);
+    }, timeoutMs);
 
     try {
       channel
@@ -110,7 +110,9 @@ async function runRealtimeChannelProbe(): Promise<{
  * Executes a non-destructive 10-point live verification suite against the shared
  * FINVOYAGE Supabase backend. Never inserts, updates, or deletes customer rows.
  */
-export async function runBackendConnectionDiagnostics(): Promise<BackendVerificationSuiteResult> {
+export async function runBackendConnectionDiagnostics(options?: {
+  realtimeTimeoutMs?: number;
+}): Promise<BackendVerificationSuiteResult> {
   const config = getSupabaseConfig();
   const normalizedUrl = normalizeSupabaseUrl(config.url || CANONICAL_SUPABASE_URL);
   const projectRef = extractSupabaseProjectRef(normalizedUrl);
@@ -223,24 +225,33 @@ export async function runBackendConnectionDiagnostics(): Promise<BackendVerifica
     });
   }
 
+  const resolvedUsersSchema = fullSchema.ok
+    ? fullSchema.tables.find(t => t.name === 'users') ||
+      fullSchema.tables.find(t => t.name === 'fundora_users')
+    : undefined;
+  const usersTableName = resolvedUsersSchema?.name || 'users';
+
   // 4. Non-PII User Count Head Query
   const t4 = Date.now();
   if (!supabase || !hasAnonKey) {
     checks.push({
       id: 'users_count',
-      label: '4. Non-PII User Count (fundora_users)',
+      label: `4. Non-PII User Count (${usersTableName})`,
       status: 'BLOCKED',
       detail: 'Blocked: requires configured Supabase client.',
       durationMs: Date.now() - t4,
     });
   } else {
+    const countCol = resolvedUsersSchema?.columns?.includes('id')
+      ? 'id'
+      : resolvedUsersSchema?.columns?.[0] || 'id';
     const { count, error } = await supabase
-      .from('fundora_users')
-      .select('id', { count: 'exact', head: true });
+      .from(usersTableName)
+      .select(countCol, { count: 'exact', head: true });
     if (error) {
       checks.push({
         id: 'users_count',
-        label: '4. Non-PII User Count (fundora_users)',
+        label: `4. Non-PII User Count (${usersTableName})`,
         status: error.code === '42501' ? 'BLOCKED' : 'FAIL',
         detail: `${error.code || 'ERR'}: ${error.message}`,
         durationMs: Date.now() - t4,
@@ -248,9 +259,9 @@ export async function runBackendConnectionDiagnostics(): Promise<BackendVerifica
     } else {
       checks.push({
         id: 'users_count',
-        label: '4. Non-PII User Count (fundora_users)',
+        label: `4. Non-PII User Count (${usersTableName})`,
         status: 'PASS',
-        detail: `HEAD count returned ${count ?? 0} total rows in public.fundora_users.`,
+        detail: `HEAD count returned ${count ?? 0} total rows in public.${usersTableName}.`,
         durationMs: Date.now() - t4,
       });
     }
@@ -302,9 +313,38 @@ export async function runBackendConnectionDiagnostics(): Promise<BackendVerifica
       durationMs: Date.now() - t6,
     });
   } else {
+    const sensitiveCols = new Set([
+      'password_hash',
+      'password_has',
+      'password',
+      'secret',
+      'service_role_key',
+      'private_key',
+    ]);
+    const exposedCols = (resolvedUsersSchema?.columns || []).filter(
+      c => !sensitiveCols.has(c.toLowerCase())
+    );
+    const preferredSafeCols = [
+      'id',
+      'full_name',
+      'name',
+      'mobile',
+      'phone',
+      'is_active',
+      'total_earning',
+      'wallet_balance',
+      'created_at',
+    ].filter(c => exposedCols.includes(c));
+    const safeSelectCols =
+      preferredSafeCols.length > 0
+        ? preferredSafeCols
+        : exposedCols.length > 0
+        ? exposedCols.slice(0, 6)
+        : ['id'];
+
     const { data: sampleUsers, error: userErr } = await supabase
-      .from('fundora_users')
-      .select('id, full_name, mobile, is_active, total_earning, created_at')
+      .from(usersTableName)
+      .select(safeSelectCols.join(', '))
       .limit(2);
     if (userErr) {
       checks.push({
@@ -315,14 +355,18 @@ export async function runBackendConnectionDiagnostics(): Promise<BackendVerifica
         durationMs: Date.now() - t6,
       });
     } else {
-      const leaked = Array.isArray(sampleUsers) && sampleUsers.some(u => 'password_hash' in u);
+      const leaked =
+        Array.isArray(sampleUsers) &&
+        sampleUsers.some(
+          u => u && typeof u === 'object' && ('password_hash' in u || 'password_has' in u)
+        );
       checks.push({
         id: 'safe_user_projection',
         label: '6. Safe User Projection (No password_hash)',
         status: leaked ? 'FAIL' : 'PASS',
         detail: leaked
           ? 'SECURITY FAIL: password_hash field appeared in browser query response!'
-          : `Returned ${sampleUsers?.length ?? 0} user record(s); password_hash absent.`,
+          : `Returned ${sampleUsers?.length ?? 0} user record(s) from public.${usersTableName} (${safeSelectCols.join(', ')}); password_hash absent.`,
         durationMs: Date.now() - t6,
       });
     }
@@ -418,7 +462,7 @@ export async function runBackendConnectionDiagnostics(): Promise<BackendVerifica
     });
   } else {
     const [rtRes, bucketRes] = await Promise.all([
-      runRealtimeChannelProbe(),
+      runRealtimeChannelProbe(options?.realtimeTimeoutMs ?? 5000),
       supabase.storage.listBuckets(),
     ]);
     const bucketNames = Array.isArray(bucketRes.data) ? bucketRes.data.map(b => b.name) : [];

@@ -958,3 +958,104 @@ export function buildUserReferralDashboardView(params: {
     history,
   };
 }
+
+export function extractMissingColumnFromPgError(message?: string | null): string | null {
+  if (!message) return null;
+  const pgMatch = message.match(/column\s+(?:[a-z0-9_]+\.)?"?([a-z0-9_]+)"?\s+does not exist/i);
+  if (pgMatch?.[1]) return pgMatch[1];
+  const pgrstMatch = message.match(/could not find the '([^']+)' column/i);
+  if (pgrstMatch?.[1]) return pgrstMatch[1];
+  return null;
+}
+
+export function isMissingColumnPgError(code?: string | null, message?: string | null): boolean {
+  if (code === '42703' || code === 'PGRST204') return true;
+  if (!message) return false;
+  return (
+    /column\s+.*\s+does not exist/i.test(message) ||
+    /could not find the '[^']+' column/i.test(message)
+  );
+}
+
+function last10Digits(raw?: string | null): string {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : '';
+}
+
+export function doesRecordMatchUser(
+  user: Pick<UserProfile, 'id' | 'phone' | 'customer_id' | 'auth_user_id'>,
+  record: { user_id?: string | null; customer_id?: string | null; user_phone?: string | null }
+): boolean {
+  const uIdKey = normalizeUserIdKey(user.id);
+  const recIdKey = normalizeUserIdKey(record.user_id);
+  if (uIdKey && recIdKey && uIdKey === recIdKey) return true;
+
+  if (user.customer_id && record.customer_id) {
+    if (normalizeUserIdKey(user.customer_id) === normalizeUserIdKey(record.customer_id)) {
+      return true;
+    }
+  }
+  if (user.customer_id && record.user_id) {
+    if (normalizeUserIdKey(user.customer_id) === recIdKey) return true;
+  }
+
+  if (user.auth_user_id && record.user_id) {
+    if (user.auth_user_id.trim().toLowerCase() === String(record.user_id).trim().toLowerCase()) {
+      return true;
+    }
+  }
+
+  const uPhone = last10Digits(user.phone);
+  const recPhone = last10Digits(record.user_phone);
+  if (uPhone && recPhone && uPhone === recPhone) return true;
+
+  return false;
+}
+
+export function enrichTransactionsWithUsers(
+  transactions: PaymentTransaction[],
+  users: UserProfile[]
+): PaymentTransaction[] {
+  if (transactions.length === 0 || users.length === 0) return transactions;
+
+  const byIdKey = new Map<string, UserProfile>();
+  const byAuthId = new Map<string, UserProfile>();
+  const byPhone = new Map<string, UserProfile>();
+
+  for (const u of users) {
+    const idKey = normalizeUserIdKey(u.id);
+    if (idKey) byIdKey.set(idKey, u);
+    if (u.customer_id) {
+      const custKey = normalizeUserIdKey(u.customer_id);
+      if (custKey && !byIdKey.has(custKey)) byIdKey.set(custKey, u);
+    }
+    if (u.auth_user_id) {
+      byAuthId.set(u.auth_user_id.trim().toLowerCase(), u);
+    }
+    const p10 = last10Digits(u.phone);
+    if (p10 && !byPhone.has(p10)) {
+      byPhone.set(p10, u);
+    }
+  }
+
+  return transactions.map(tx => {
+    if (tx.user_name && tx.user_phone) return tx;
+    const recIdKey = normalizeUserIdKey(tx.user_id || tx.customer_id);
+    const recAuth = tx.user_id ? tx.user_id.trim().toLowerCase() : '';
+    const recPhone = last10Digits(tx.user_phone);
+    const matched =
+      (recIdKey && byIdKey.get(recIdKey)) ||
+      (recAuth && byAuthId.get(recAuth)) ||
+      (recPhone && byPhone.get(recPhone)) ||
+      undefined;
+
+    if (!matched) return tx;
+    return {
+      ...tx,
+      user_name: tx.user_name || matched.full_name || undefined,
+      user_phone: tx.user_phone || matched.phone || undefined,
+      customer_id: tx.customer_id || matched.customer_id || undefined,
+    };
+  });
+}
+

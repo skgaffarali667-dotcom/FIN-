@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   LayoutDashboard,
   Users,
@@ -53,6 +53,7 @@ import {
   hasAdminPermission,
   hasSupabaseJwtSession,
 } from '../../lib/authService';
+import { enrichTransactionsWithUsers } from '../../lib/finvoyageDomainHelpers';
 import { getSupabase } from '../../lib/supabase';
 
 // Section Components
@@ -149,6 +150,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [hasSupabaseJwt, setHasSupabaseJwt] = useState<boolean>(true);
   const [presenceNote, setPresenceNote] = useState<string | null>(null);
   const [showSecurityModal, setShowSecurityModal] = useState<boolean>(false);
+  const usersRef = useRef<UserProfile[]>([]);
 
   useEffect(() => {
     let isMounted = true;
@@ -171,7 +173,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         // Subscribe strictly to verified base tables (Postgres Realtime does not stream events from views)
         const bookingsWatch = ['fundora_bookings'].filter(hasTable);
-        const usersWatch = ['fundora_users'].filter(hasTable);
+        const usersWatch = ['users', 'fundora_users'].filter(hasTable);
         const winnersWatch = ['fundora_winners'].filter(hasTable);
         const paymentsWatch = Array.from(
           new Set(
@@ -228,8 +230,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
               fetchUsersWithDiagnostics().then(res => {
                 if (!isMounted) return;
+                usersRef.current = res.data;
                 setUsersDiagnostic(res);
                 setUsers(res.data);
+                setTransactions(prev => enrichTransactionsWithUsers(prev, res.data));
                 setLastSyncedAt(new Date().toISOString());
                 emitRealtimeTable(tbl);
               });
@@ -250,8 +254,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
               fetchPaymentsWithDiagnostics().then(res => {
                 if (!isMounted) return;
-                setPaymentsDiagnostic(res);
-                setTransactions(res.data);
+                const enriched = enrichTransactionsWithUsers(res.data, usersRef.current);
+                setPaymentsDiagnostic({ ...res, data: enriched });
+                setTransactions(enriched);
                 setLastSyncedAt(new Date().toISOString());
                 emitRealtimeTable(tbl);
               });
@@ -347,16 +352,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         hasSupabaseJwtSession(),
       ]);
 
+      const enrichedTransactions = enrichTransactionsWithUsers(pRes.data, uRes.data);
+      usersRef.current = uRes.data;
       setHasSupabaseJwt(jwtValid);
       setUsersDiagnostic(uRes);
       setSeatsDiagnostic(sRes);
       setWinnersDiagnostic(wRes);
-      setPaymentsDiagnostic(pRes);
+      setPaymentsDiagnostic({ ...pRes, data: enrichedTransactions });
 
       setUsers(uRes.data);
       setSeats(sRes.data);
       setWinners(wRes.data);
-      setTransactions(pRes.data);
+      setTransactions(enrichedTransactions);
       setLastSyncedAt(new Date().toISOString());
     } catch (e) {
       console.warn('Data sync note:', e);

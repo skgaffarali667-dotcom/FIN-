@@ -218,7 +218,7 @@ export const SupabaseSetupTab: React.FC = () => {
             <span className="font-bold">Zero-Drop &amp; Production Preservation Guarantee:</span>
             <p className="mt-0.5 text-emerald-800">
               FINVOYAGE reads and writes your existing live production data in{' '}
-              <code className="font-mono font-bold">public.fundora_users</code>,{' '}
+              <code className="font-mono font-bold">public.users</code>,{' '}
               <code className="font-mono font-bold">public.fundora_bookings</code>,{' '}
               <code className="font-mono font-bold">public.fundora_winners</code>, and{' '}
               <code className="font-mono font-bold">public.app_releases</code> while preserving verified Merchant UPI{' '}
@@ -434,7 +434,7 @@ export const SupabaseSetupTab: React.FC = () => {
           <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
             <span className="font-bold text-blue-600 block mb-1">Step 3: Review &amp; Run</span>
             <p className="text-slate-600 text-[11px]">
-              Review statements and click <strong>Run</strong>, then click <strong>Re-Inspect Live Schema</strong> above to verify.
+              Review statements and click <strong>Run</strong> (include <code className="font-mono">NOTIFY pgrst, &apos;reload schema&apos;;</code> if schema cache is stale), then click <strong>Re-Inspect Live Schema</strong> above to verify.
             </p>
           </div>
         </div>
@@ -458,7 +458,7 @@ export const SupabaseSetupTab: React.FC = () => {
                 Android APK Presence Sync Reference (<code className="font-mono">com.aistudio.finvoyage.bktix</code>)
               </h4>
               <p className="text-xs text-slate-500">
-                Optional Kotlin snippet for your separate Android repository to update <code className="font-mono">fundora_users.last_active_at</code> &amp; <code className="font-mono">last_login_at</code>.
+                Optional Kotlin snippet for your separate Android repository to update <code className="font-mono">users.last_active_at</code> &amp; <code className="font-mono">last_login_at</code>.
               </p>
             </div>
           </div>

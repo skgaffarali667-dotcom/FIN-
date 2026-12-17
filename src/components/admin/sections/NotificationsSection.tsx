@@ -78,7 +78,9 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
         return;
       }
       setSchemaVerified(true);
-      const fuSchema = fullSchema.tables.find(t => t.name === 'fundora_users');
+      const fuSchema =
+        fullSchema.tables.find(t => t.name === 'users') ||
+        fullSchema.tables.find(t => t.name === 'fundora_users');
       const notifSchema = fullSchema.tables.find(t => t.name === 'notifications');
       const hasTargetRpcAndAuthCol = Boolean(
         fuSchema?.columns.includes('auth_user_id') &&
@@ -188,7 +190,7 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
     }
     if (target !== 'all' && !targetedPushSupported) {
       setSendError(
-        'Targeted push audiences require fundora_users.auth_user_id and get_notification_target_tokens() to be verified in Supabase.'
+        'Targeted push audiences require users.auth_user_id and get_notification_target_tokens() to be verified in Supabase.'
       );
       return;
     }
@@ -436,7 +438,7 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
                       </>
                     ) : (
                       <>
-                        Targeted audiences are unavailable until <code className="font-mono">fundora_users.auth_user_id</code> and{' '}
+                        Targeted audiences are unavailable until <code className="font-mono">users.auth_user_id</code> and{' '}
                         <code className="font-mono">get_notification_target_tokens()</code> are deployed in Supabase. Switch to &ldquo;All Registered APK Users&rdquo; to broadcast.
                       </>
                     )}

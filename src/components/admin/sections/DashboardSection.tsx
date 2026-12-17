@@ -95,7 +95,9 @@ export const DashboardSection: React.FC<DashboardSectionProps> = ({
   const winnersError = winnersDiagnostic?.status === 'error';
   const paymentsError = paymentsDiagnostic?.status === 'error';
 
-  const totalUsers = users.length;
+  const totalUsers = usersError
+    ? 0
+    : Math.max(users.length, usersDiagnostic?.rowCount ?? 0);
   const onlineUsers = users.filter(u => u.is_online).length;
   const activeUsers = users.filter(
     u => u.account_status === 'active' || u.account_status === 'online'
@@ -239,7 +241,7 @@ export const DashboardSection: React.FC<DashboardSectionProps> = ({
               : 'Production APK & Web Sync Center'}
           </h2>
           <p className="text-xs text-blue-200 mt-1 max-w-2xl leading-relaxed">
-            Connected to live FINVOYAGE production tables: <code className="font-mono text-white">public.{usersDiagnostic?.tableProbed || 'fundora_users'}</code>,{' '}
+            Connected to live FINVOYAGE production tables: <code className="font-mono text-white">public.{usersDiagnostic?.tableProbed || 'users'}</code>,{' '}
             <code className="font-mono text-white">public.{seatsDiagnostic?.tableProbed || 'fundora_bookings'}</code>,{' '}
             <code className="font-mono text-white">public.{winnersDiagnostic?.tableProbed || 'fundora_winners'}</code>, and{' '}
             <code className="font-mono text-white">public.app_releases</code>. Zero mock values used.
