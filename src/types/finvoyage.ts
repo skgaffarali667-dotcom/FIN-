@@ -487,6 +487,7 @@ export interface FeatureQueryResult<T> {
   status: QueryStatus;
   error: string | null;
   tableProbed: string;
+  endpointProbed?: string;
   rowCount: number;
   detectedColumns: string[];
   httpStatus?: number;

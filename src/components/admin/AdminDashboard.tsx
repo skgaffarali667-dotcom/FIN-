@@ -173,7 +173,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         // Subscribe strictly to verified base tables (Postgres Realtime does not stream events from views)
         const bookingsWatch = ['fundora_bookings'].filter(hasTable);
-        const usersWatch = ['users', 'fundora_users'].filter(hasTable);
+        const usersWatch = ['users'].filter(hasTable);
         const winnersWatch = ['fundora_winners'].filter(hasTable);
         const paymentsWatch = Array.from(
           new Set(

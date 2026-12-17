@@ -226,10 +226,9 @@ export async function runBackendConnectionDiagnostics(options?: {
   }
 
   const resolvedUsersSchema = fullSchema.ok
-    ? fullSchema.tables.find(t => t.name === 'users') ||
-      fullSchema.tables.find(t => t.name === 'fundora_users')
+    ? fullSchema.tables.find(t => t.name === 'users')
     : undefined;
-  const usersTableName = resolvedUsersSchema?.name || 'users';
+  const usersTableName = 'users';
 
   // 4. Non-PII User Count Head Query
   const t4 = Date.now();
@@ -245,6 +244,7 @@ export async function runBackendConnectionDiagnostics(options?: {
     const countCol = resolvedUsersSchema?.columns?.includes('id')
       ? 'id'
       : resolvedUsersSchema?.columns?.[0] || 'id';
+    const countEndpoint = `${normalizedUrl}/rest/v1/${usersTableName}?select=${countCol}`;
     const { count, error } = await supabase
       .from(usersTableName)
       .select(countCol, { count: 'exact', head: true });
@@ -253,7 +253,7 @@ export async function runBackendConnectionDiagnostics(options?: {
         id: 'users_count',
         label: `4. Non-PII User Count (${usersTableName})`,
         status: error.code === '42501' ? 'BLOCKED' : 'FAIL',
-        detail: `${error.code || 'ERR'}: ${error.message}`,
+        detail: `${countEndpoint} -> ${error.code || 'ERR'}: ${error.message}`,
         durationMs: Date.now() - t4,
       });
     } else {
@@ -261,7 +261,7 @@ export async function runBackendConnectionDiagnostics(options?: {
         id: 'users_count',
         label: `4. Non-PII User Count (${usersTableName})`,
         status: 'PASS',
-        detail: `HEAD count returned ${count ?? 0} total rows in public.${usersTableName}.`,
+        detail: `${countEndpoint} returned ${count ?? 0} total rows in public.${usersTableName}.`,
         durationMs: Date.now() - t4,
       });
     }
@@ -342,6 +342,7 @@ export async function runBackendConnectionDiagnostics(options?: {
         ? exposedCols.slice(0, 6)
         : ['id'];
 
+    const projEndpoint = `${normalizedUrl}/rest/v1/${usersTableName}?select=${safeSelectCols.join(',')}&limit=2`;
     const { data: sampleUsers, error: userErr } = await supabase
       .from(usersTableName)
       .select(safeSelectCols.join(', '))
@@ -351,7 +352,7 @@ export async function runBackendConnectionDiagnostics(options?: {
         id: 'safe_user_projection',
         label: '6. Safe User Projection (No password_hash)',
         status: userErr.code === '42501' ? 'BLOCKED' : 'FAIL',
-        detail: `${userErr.code || 'ERR'}: ${userErr.message}`,
+        detail: `${projEndpoint} -> ${userErr.code || 'ERR'}: ${userErr.message}`,
         durationMs: Date.now() - t6,
       });
     } else {
@@ -365,8 +366,8 @@ export async function runBackendConnectionDiagnostics(options?: {
         label: '6. Safe User Projection (No password_hash)',
         status: leaked ? 'FAIL' : 'PASS',
         detail: leaked
-          ? 'SECURITY FAIL: password_hash field appeared in browser query response!'
-          : `Returned ${sampleUsers?.length ?? 0} user record(s) from public.${usersTableName} (${safeSelectCols.join(', ')}); password_hash absent.`,
+          ? `SECURITY FAIL: password_hash field appeared in public.${usersTableName} query response!`
+          : `public.${usersTableName} (${projEndpoint}) returned ${sampleUsers?.length ?? 0} user record(s); password_hash absent.`,
         durationMs: Date.now() - t6,
       });
     }

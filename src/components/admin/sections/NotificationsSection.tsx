@@ -78,9 +78,7 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
         return;
       }
       setSchemaVerified(true);
-      const fuSchema =
-        fullSchema.tables.find(t => t.name === 'users') ||
-        fullSchema.tables.find(t => t.name === 'fundora_users');
+      const fuSchema = fullSchema.tables.find(t => t.name === 'users');
       const notifSchema = fullSchema.tables.find(t => t.name === 'notifications');
       const hasTargetRpcAndAuthCol = Boolean(
         fuSchema?.columns.includes('auth_user_id') &&

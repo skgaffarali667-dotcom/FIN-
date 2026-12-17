@@ -149,11 +149,18 @@ export const DashboardSection: React.FC<DashboardSectionProps> = ({
     [...publishedReleases].sort((a, b) => b.version_code - a.version_code)[0];
   const totalApkDownloads = releases.reduce((sum, r) => sum + (r.download_count || 0), 0);
 
-  const activeErrors: { feature: string; table: string; error: string; code?: number }[] = [];
+  const activeErrors: {
+    feature: string;
+    table: string;
+    endpoint?: string;
+    error: string;
+    code?: number;
+  }[] = [];
   if (usersDiagnostic?.error) {
     activeErrors.push({
       feature: 'User Management',
       table: usersDiagnostic.tableProbed,
+      endpoint: usersDiagnostic.endpointProbed,
       error: usersDiagnostic.error,
       code: usersDiagnostic.httpStatus,
     });
@@ -246,6 +253,12 @@ export const DashboardSection: React.FC<DashboardSectionProps> = ({
             <code className="font-mono text-white">public.{winnersDiagnostic?.tableProbed || 'fundora_winners'}</code>, and{' '}
             <code className="font-mono text-white">public.app_releases</code>. Zero mock values used.
           </p>
+          {usersDiagnostic?.endpointProbed && (
+            <p className="text-[11px] font-mono text-blue-200/90 mt-1 break-all">
+              User Query Endpoint: <span className="text-white">{usersDiagnostic.endpointProbed}</span>{' '}
+              ({usersDiagnostic.httpStatus ? `HTTP ${usersDiagnostic.httpStatus}` : usersDiagnostic.status})
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -330,6 +343,11 @@ export const DashboardSection: React.FC<DashboardSectionProps> = ({
                     </span>
                   )}
                 </div>
+                {err.endpoint && (
+                  <p className="text-[10px] font-mono text-slate-500 break-all mb-0.5">
+                    Endpoint: {err.endpoint}
+                  </p>
+                )}
                 <p className="text-slate-600 text-[11px] font-mono leading-relaxed">{err.error}</p>
               </div>
             ))}

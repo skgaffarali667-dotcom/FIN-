@@ -245,16 +245,6 @@ const SAFE_FALLBACK_COLUMNS: Record<string, string[]> = {
     'role',
     'created_at',
   ],
-  fundora_users: [
-    'id',
-    'mobile',
-    'full_name',
-    'referred_by',
-    'is_active',
-    'total_earning',
-    'role',
-    'created_at',
-  ],
   admin_users: [
     'id',
     'identifier',
@@ -1717,8 +1707,8 @@ function mapRawUserRow(row: any): {
   };
 }
 
-const USER_TABLE_CANDIDATES = ['users', 'fundora_users'];
-let activeResolvedUsersTable = 'users';
+const USER_TABLE_NAME = 'users';
+const activeResolvedUsersTable = USER_TABLE_NAME;
 
 export function getResolvedUsersTable(): string {
   return activeResolvedUsersTable;
@@ -1727,12 +1717,16 @@ export function getResolvedUsersTable(): string {
 export async function fetchUsersWithDiagnostics(): Promise<FeatureQueryResult<UserProfile[]>> {
   const startTime = Date.now();
   const config = getSupabaseConfig();
+  const baseUrl = normalizeSupabaseUrl(config.url);
+  const endpointUrl = baseUrl ? `${baseUrl}/rest/v1/${USER_TABLE_NAME}` : `/rest/v1/${USER_TABLE_NAME}`;
+
   if (!config.url || !config.anonKey) {
     return {
       data: [],
       status: 'unconfigured',
       error: 'Supabase URL or Anon Key is missing. Configure Supabase in the Supabase Setup tab.',
-      tableProbed: 'users',
+      tableProbed: USER_TABLE_NAME,
+      endpointProbed: endpointUrl,
       rowCount: 0,
       detectedColumns: [],
       queryDurationMs: 0,
@@ -1742,71 +1736,50 @@ export async function fetchUsersWithDiagnostics(): Promise<FeatureQueryResult<Us
   let fullSchema = await inspectPostgrestOpenApiFull();
   let exposedSet = new Set(fullSchema.tables.map(t => t.name));
 
-  let tablesToTry = USER_TABLE_CANDIDATES;
-  if (fullSchema.ok) {
-    let present = USER_TABLE_CANDIDATES.filter(t => exposedSet.has(t));
-    if (present.length === 0) {
-      fullSchema = await inspectPostgrestOpenApiFull(true);
-      exposedSet = new Set(fullSchema.tables.map(t => t.name));
-      present = USER_TABLE_CANDIDATES.filter(t => exposedSet.has(t));
-    }
-    if (fullSchema.ok && present.length === 0) {
+  if (fullSchema.ok && !exposedSet.has(USER_TABLE_NAME)) {
+    fullSchema = await inspectPostgrestOpenApiFull(true);
+    exposedSet = new Set(fullSchema.tables.map(t => t.name));
+    if (fullSchema.ok && !exposedSet.has(USER_TABLE_NAME)) {
       return {
         data: [],
         status: 'error',
         error: 'PGRST205: public.users base table was not found in live schema.',
-        tableProbed: 'users',
+        tableProbed: USER_TABLE_NAME,
+        endpointProbed: endpointUrl,
         rowCount: 0,
         detectedColumns: [],
         httpStatus: 404,
         queryDurationMs: Date.now() - startTime,
       };
     }
-    if (present.length > 0) {
-      tablesToTry = present;
-    }
   }
 
-  let chosenResult: DirectQueryResult<UserProfile> | null = null;
   let detectedHeartbeatColumn: string | null = null;
   let onlineByBooleanCount = 0;
 
-  for (const tbl of tablesToTry) {
-    let hbCol: string | null = null;
-    let boolOnline = 0;
-    const res = await queryExactTable<UserProfile>(
-      tbl,
-      (row: any) => {
-        const mapped = mapRawUserRow(row);
-        if (mapped.matchedCol && !hbCol) hbCol = mapped.matchedCol;
-        if (mapped.explicitOnline) boolOnline++;
-        return mapped.profile;
-      },
-      { orderCol: 'created_at', ascending: false, limit: 1000, fetchAll: true }
-    );
-
-    if (!res.error) {
-      if (!chosenResult || (chosenResult.rowCount === 0 && res.rowCount > 0)) {
-        chosenResult = res;
-        detectedHeartbeatColumn = hbCol;
-        onlineByBooleanCount = boolOnline;
-        activeResolvedUsersTable = tbl;
-      }
-      if (res.rowCount > 0) break;
-    } else if (!chosenResult) {
-      chosenResult = res;
-    }
-  }
+  const result = await queryExactTable<UserProfile>(
+    USER_TABLE_NAME,
+    (row: any) => {
+      const mapped = mapRawUserRow(row);
+      if (mapped.matchedCol && !detectedHeartbeatColumn) detectedHeartbeatColumn = mapped.matchedCol;
+      if (mapped.explicitOnline) onlineByBooleanCount++;
+      return mapped.profile;
+    },
+    { orderCol: 'created_at', ascending: false, limit: 1000, fetchAll: true }
+  );
 
   const duration = Date.now() - startTime;
-  const result = chosenResult!;
+  const selectSuffix =
+    result.detectedColumns.length > 0 ? `?select=${result.detectedColumns.join(',')}` : '';
+  const queriedEndpoint = `${endpointUrl}${selectSuffix}`;
 
   if (result.error) {
     return {
       data: [],
       status: 'error',
       error: result.error,
-      tableProbed: result.tableName,
+      tableProbed: USER_TABLE_NAME,
+      endpointProbed: queriedEndpoint,
       rowCount: 0,
       detectedColumns: [],
       httpStatus: result.httpStatus,
@@ -1816,18 +1789,19 @@ export async function fetchUsersWithDiagnostics(): Promise<FeatureQueryResult<Us
 
   let diagnosticNote = '';
   if (detectedHeartbeatColumn) {
-    diagnosticNote = `Presence via public.${activeResolvedUsersTable}.${detectedHeartbeatColumn} (5m Online / <30d Active / >=30d Inactive).`;
+    diagnosticNote = `Presence via public.${USER_TABLE_NAME}.${detectedHeartbeatColumn} (5m Online / <30d Active / >=30d Inactive).`;
   } else if (onlineByBooleanCount > 0) {
-    diagnosticNote = `Presence via boolean flag in public.${activeResolvedUsersTable}.`;
+    diagnosticNote = `Presence via boolean flag in public.${USER_TABLE_NAME}.`;
   } else if (result.detectedColumns.length > 0) {
-    diagnosticNote = `No APK heartbeat column (${HEARTBEAT_COLUMNS.slice(0, 4).join(', ')}) found yet in public.${activeResolvedUsersTable}.`;
+    diagnosticNote = `No APK heartbeat column (${HEARTBEAT_COLUMNS.slice(0, 4).join(', ')}) found yet in public.${USER_TABLE_NAME}.`;
   }
 
   return {
     data: result.data,
     status: result.data.length === 0 ? 'empty' : 'success',
     error: null,
-    tableProbed: activeResolvedUsersTable,
+    tableProbed: USER_TABLE_NAME,
+    endpointProbed: queriedEndpoint,
     rowCount: result.rowCount,
     detectedColumns: result.detectedColumns,
     httpStatus: result.httpStatus,
@@ -1869,20 +1843,8 @@ export async function fetchOnlineUserPresenceSnapshot(): Promise<{
   }
 
   try {
-    let targetTable = activeResolvedUsersTable || 'users';
-    let tableInfo = await getExposedTableInfo(targetTable);
-
-    if (tableInfo.checked && !tableInfo.exists) {
-      const altTable = USER_TABLE_CANDIDATES.find(t => t !== targetTable);
-      if (altTable) {
-        const altInfo = await getExposedTableInfo(altTable);
-        if (altInfo.checked && altInfo.exists) {
-          targetTable = altTable;
-          tableInfo = altInfo;
-          activeResolvedUsersTable = altTable;
-        }
-      }
-    }
+    const targetTable = USER_TABLE_NAME;
+    const tableInfo = await getExposedTableInfo(targetTable);
 
     if (tableInfo.checked && !tableInfo.exists) {
       const reason = `Table public.${targetTable} not found in schema.`;
@@ -4430,9 +4392,7 @@ export async function sendAppNotification(
         'Cannot verify targeted notification schema (OpenAPI inspection failed). Targeted audiences are blocked to prevent misrouted notifications.'
       );
     }
-    const fuSchema =
-      fullSchema.tables.find(t => t.name === 'users') ||
-      fullSchema.tables.find(t => t.name === 'fundora_users');
+    const fuSchema = fullSchema.tables.find(t => t.name === 'users');
     const hasAuthUserMapping = Boolean(fuSchema?.columns.includes('auth_user_id'));
     const hasTargetRpc = fullSchema.rpcs.includes('get_notification_target_tokens');
     if (!hasAuthUserMapping || !hasTargetRpc) {
@@ -5125,7 +5085,6 @@ export async function auditDatabaseSchema(): Promise<DatabaseAuditReport> {
 
   const knownTargets = [
     'users',
-    'fundora_users',
     'fundora_bookings',
     'bookings',
     'winners',

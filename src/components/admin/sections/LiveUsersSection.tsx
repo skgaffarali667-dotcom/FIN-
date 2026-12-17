@@ -365,6 +365,11 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
             <p className="text-xs text-slate-500">
               Real Android APK users (<code className="font-mono text-blue-700 font-semibold">public.{usersDiagnostic?.tableProbed || 'users'}</code>) with presence tracking, 30-day activity tracking, notes, and safe deactivation.
             </p>
+            {usersDiagnostic?.endpointProbed && (
+              <p className="text-[11px] font-mono text-slate-400 mt-0.5 break-all">
+                Endpoint: {usersDiagnostic.endpointProbed}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -442,7 +447,14 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
         <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl text-xs text-rose-900 flex items-start gap-3">
           <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
           <div>
-            <span className="font-bold block">User Directory Query Failed</span>
+            <span className="font-bold block">
+              User Directory Query Failed (Probed: public.{usersDiagnostic.tableProbed})
+            </span>
+            {usersDiagnostic.endpointProbed && (
+              <span className="font-mono text-[10px] text-rose-800 block break-all">
+                Endpoint: {usersDiagnostic.endpointProbed}
+              </span>
+            )}
             <span className="font-mono text-[11px] text-rose-700">{usersDiagnostic.error}</span>
           </div>
         </div>

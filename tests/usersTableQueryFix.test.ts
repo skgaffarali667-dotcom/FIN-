@@ -117,20 +117,42 @@ async function setupMockSupabase(
   };
 }
 
-test('No hardcoded fundora_users default queries or unverified assumed selects remain in diagnostics or UI defaults', () => {
-  const diagnosticsSrc = fs.readFileSync(
-    path.join(ROOT_DIR, 'src/lib/connectionDiagnostics.ts'),
+test('Zero fundora_users references remain in executable source files or diagnostic scripts', () => {
+  const filesToCheck = [
+    'src/lib/finvoyageService.ts',
+    'src/lib/connectionDiagnostics.ts',
+    'src/lib/finvoyageDomainHelpers.ts',
+    'src/components/admin/AdminDashboard.tsx',
+    'src/components/admin/SupabaseSetupTab.tsx',
+    'src/components/admin/sections/DashboardSection.tsx',
+    'src/components/admin/sections/LiveUsersSection.tsx',
+    'src/components/admin/sections/NotificationsSection.tsx',
+    'src/components/admin/sections/ReferralManagementSection.tsx',
+    'src/components/admin/sections/ApkVersionManagementSection.tsx',
+    'scripts/verify-supabase-connection.ts',
+  ];
+
+  for (const rel of filesToCheck) {
+    const content = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    assert.doesNotMatch(
+      content,
+      /fundora_users/,
+      `${rel} must contain zero fundora_users references`
+    );
+  }
+
+  const dashboardSectionSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/admin/sections/DashboardSection.tsx'),
     'utf8'
   );
-  assert.doesNotMatch(diagnosticsSrc, /\.from\('fundora_users'\)/);
-  assert.doesNotMatch(diagnosticsSrc, /total_earning, created_at'\)/);
+  assert.match(dashboardSectionSrc, /endpointProbed/);
 
-  const dashboardSrc = fs.readFileSync(
+  const adminDashboardSrc = fs.readFileSync(
     path.join(ROOT_DIR, 'src/components/admin/AdminDashboard.tsx'),
     'utf8'
   );
-  assert.match(dashboardSrc, /usersWatch = \['users', 'fundora_users'\]\.filter\(hasTable\)/);
-  assert.match(dashboardSrc, /enrichTransactionsWithUsers/);
+  assert.match(adminDashboardSrc, /usersWatch = \['users'\]\.filter\(hasTable\)/);
+  assert.match(adminDashboardSrc, /enrichTransactionsWithUsers/);
 });
 
 test('fetchUsersWithDiagnostics queries public.users with OpenAPI-verified columns, excludes password_hash, and paginates >1000 users', async () => {
@@ -217,6 +239,10 @@ test('fetchUsersWithDiagnostics queries public.users with OpenAPI-verified colum
     const res = await fetchUsersWithDiagnostics();
     assert.equal(res.status, 'success');
     assert.equal(res.tableProbed, 'users');
+    assert.match(
+      res.endpointProbed || '',
+      /^https:\/\/qpotumngfypjpaazbdgz\.supabase\.co\/rest\/v1\/users/
+    );
     assert.equal(res.data.length, 1002);
     assert.equal(res.rowCount, 1002);
     assert.equal(res.data[0].full_name, 'Legacy APK User');

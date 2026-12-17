@@ -216,7 +216,6 @@ export const ReferralManagementSection: React.FC<ReferralManagementSectionProps>
       if (
         table === 'referrals' ||
         table === 'users' ||
-        table === 'fundora_users' ||
         table === 'payment_requests' ||
         table === 'referral_commissions' ||
         table === 'referral_commission_settings'

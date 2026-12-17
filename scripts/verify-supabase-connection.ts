@@ -78,7 +78,7 @@ async function main() {
   if (!hasAnonKey) {
     const blockedLabels = [
       'PostgREST OpenAPI Schema (/rest/v1/)',
-      'Non-PII Row Count (fundora_users)',
+      'Non-PII Row Count (users)',
       'Admin Table Probe (admin_users)',
       'Safe User Projection (Zero password_hash)',
       '180-Seat Bookings Retrieval (fundora_bookings)',
@@ -127,13 +127,15 @@ async function main() {
 
   // 4. Non-PII User Count
   const { count: userCount, error: userCountErr } = await supabase
-    .from('fundora_users')
+    .from('users')
     .select('id', { count: 'exact', head: true });
   logCheck(
     4,
-    'Non-PII Row Count (fundora_users)',
+    'Non-PII Row Count (users)',
     userCountErr ? (userCountErr.code === '42501' ? 'BLOCKED' : 'FAIL') : 'PASS',
-    userCountErr ? `${userCountErr.code}: ${userCountErr.message}` : `Total rows: ${userCount ?? 0}`
+    userCountErr
+      ? `${url}/rest/v1/users?select=id -> ${userCountErr.code}: ${userCountErr.message}`
+      : `${url}/rest/v1/users?select=id -> Total rows: ${userCount ?? 0}`
   );
 
   // 5. Admin Table Probe (no password_hash)
@@ -151,9 +153,10 @@ async function main() {
   );
 
   // 6. Safe User Projection
+  const safeSelect = 'id, full_name, mobile, is_active, total_earning, created_at';
   const { data: safeUsers, error: safeUserErr } = await supabase
-    .from('fundora_users')
-    .select('id, full_name, mobile, is_active, total_earning, created_at')
+    .from('users')
+    .select(safeSelect)
     .limit(2);
   const leaked = Array.isArray(safeUsers) && safeUsers.some(r => 'password_hash' in r);
   logCheck(
@@ -161,10 +164,10 @@ async function main() {
     'Safe User Projection (Zero password_hash)',
     safeUserErr ? (safeUserErr.code === '42501' ? 'BLOCKED' : 'FAIL') : leaked ? 'FAIL' : 'PASS',
     safeUserErr
-      ? `${safeUserErr.code}: ${safeUserErr.message}`
+      ? `${url}/rest/v1/users?select=${safeSelect} -> ${safeUserErr.code}: ${safeUserErr.message}`
       : leaked
       ? 'password_hash leaked!'
-      : `Returned ${safeUsers?.length ?? 0} safe row(s); password_hash excluded.`
+      : `${url}/rest/v1/users?select=${safeSelect} -> Returned ${safeUsers?.length ?? 0} safe row(s); password_hash excluded.`
   );
 
   // 7. Bookings Retrieval
