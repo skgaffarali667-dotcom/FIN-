@@ -1,18 +1,18 @@
 import React from 'react';
-import { ShieldCheck, Lock, MessageCircle } from 'lucide-react';
+import { ShieldCheck, Lock, MessageCircle, Phone } from 'lucide-react';
 import {
   OFFICIAL_WEBSITE_HOST,
-  WHATSAPP_SUPPORT_NUMBER,
-  WHATSAPP_SUPPORT_URL,
+  ResolvedSupportContacts,
 } from '../lib/finvoyageDomainHelpers';
 import finvoyageLogo from '../assets/images/finvoyage_logo_1793988190637.jpg';
 
 interface FooterProps {
   onToggleAdmin: () => void;
   isAdminView: boolean;
+  supportContacts?: ResolvedSupportContacts;
 }
 
-export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView }) => {
+export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView, supportContacts }) => {
   return (
     <footer className="bg-white border-t border-slate-200 py-12 text-xs text-slate-500">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -56,17 +56,30 @@ export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView }) =>
               <li>
                 <a href="#verify" className="hover:text-blue-600 transition-colors">Verify SHA-256 Checksum</a>
               </li>
-              <li>
-                <a
-                  href={WHATSAPP_SUPPORT_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-800 font-semibold transition-colors"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>Help &amp; Support ({WHATSAPP_SUPPORT_NUMBER})</span>
-                </a>
-              </li>
+              {supportContacts?.hasWhatsapp && (
+                <li>
+                  <a
+                    href={supportContacts.whatsappUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-800 font-semibold transition-colors"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>WhatsApp Support ({supportContacts.whatsappDisplay})</span>
+                  </a>
+                </li>
+              )}
+              {supportContacts?.hasHelpline && (
+                <li>
+                  <a
+                    href={supportContacts.helplineTelUrl}
+                    className="inline-flex items-center gap-1.5 text-slate-700 hover:text-blue-700 font-semibold transition-colors"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    <span>Helpline ({supportContacts.helplineDisplay})</span>
+                  </a>
+                </li>
+              )}
             </ul>
           </div>
 
@@ -85,15 +98,26 @@ export const Footer: React.FC<FooterProps> = ({ onToggleAdmin, isAdminView }) =>
                 <Lock className="w-3.5 h-3.5 text-blue-600" />
                 <span>{isAdminView ? 'Exit Admin Dashboard' : 'Open Admin Portal'}</span>
               </button>
-              <a
-                href={WHATSAPP_SUPPORT_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium transition-colors"
-              >
-                <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-                <span>WhatsApp Support</span>
-              </a>
+              {supportContacts?.hasWhatsapp && (
+                <a
+                  href={supportContacts.whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium transition-colors"
+                >
+                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>WhatsApp Support</span>
+                </a>
+              )}
+              {supportContacts?.hasHelpline && (
+                <a
+                  href={supportContacts.helplineTelUrl}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium transition-colors"
+                >
+                  <Phone className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Call Helpline</span>
+                </a>
+              )}
             </div>
           </div>
         </div>

@@ -25,10 +25,119 @@ export const DEFAULT_CLEAN_APP_SETTINGS: AppSettings = {
 
 export const OFFICIAL_WEBSITE_URL = 'https://finvoyage.xyz/';
 export const OFFICIAL_WEBSITE_HOST = 'finvoyage.xyz';
-export const WHATSAPP_SUPPORT_NUMBER = '+91 7439784235';
 export const WHATSAPP_SUPPORT_MESSAGE = 'Hello FINVOYAGE Support, I need help with my account.';
-export const WHATSAPP_SUPPORT_URL =
-  'https://wa.me/917439784235?text=Hello%20FINVOYAGE%20Support%2C%20I%20need%20help%20with%20my%20account.';
+// No hardcoded support numbers: values are loaded dynamically from public.app_settings
+export const WHATSAPP_SUPPORT_NUMBER = '';
+export const WHATSAPP_SUPPORT_URL = '';
+
+export interface ResolvedSupportContacts {
+  whatsappRaw: string;
+  whatsappDisplay: string;
+  whatsappDigits: string;
+  whatsappUrl: string;
+  helplineRaw: string;
+  helplineDisplay: string;
+  helplineTelUrl: string;
+  hasWhatsapp: boolean;
+  hasHelpline: boolean;
+  hasAnySupport: boolean;
+}
+
+/**
+ * Safely normalizes a WhatsApp number for https://wa.me/<digits>.
+ * Returns '' for empty or invalid values so invalid links are never created.
+ * - 10-digit numbers (e.g. Indian mobile) are prefixed with country code 91.
+ * - International numbers (11–15 digits, with or without leading '+') keep their digits.
+ */
+export function normalizeWhatsappNumber(raw: unknown): string {
+  const str = String(raw ?? '').trim();
+  if (!str) return '';
+  if (/[a-zA-Z]/.test(str)) return '';
+
+  let digits = str.replace(/\D+/g, '');
+  if (digits.startsWith('00') && digits.length > 9) {
+    digits = digits.slice(2);
+  }
+  if (digits.length === 10) {
+    return `91${digits}`;
+  }
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return `91${digits.slice(1)}`;
+  }
+  if (digits.length < 7 || digits.length > 15) {
+    return '';
+  }
+  return digits;
+}
+
+/**
+ * Safely normalizes a helpline phone number for display and tel: links.
+ * Returns empty strings when input is blank or does not contain enough digits.
+ */
+export function normalizeHelplineNumber(raw: unknown): { display: string; telHref: string } {
+  const str = String(raw ?? '').trim();
+  if (!str) return { display: '', telHref: '' };
+  if (/[a-zA-Z]/.test(str)) return { display: '', telHref: '' };
+
+  const digits = str.replace(/\D+/g, '');
+  if (digits.length < 5 || digits.length > 15) {
+    return { display: '', telHref: '' };
+  }
+
+  const hasPlus = str.startsWith('+');
+  const telDigits = hasPlus ? `+${digits}` : digits;
+  return {
+    display: str.replace(/\s+/g, ' '),
+    telHref: `tel:${telDigits}`,
+  };
+}
+
+/**
+ * Builds a valid wa.me URL only when a valid WhatsApp number is configured.
+ * Returns '' when empty or invalid.
+ */
+export function buildWhatsappSupportUrl(
+  rawNumber: unknown,
+  message: string = WHATSAPP_SUPPORT_MESSAGE
+): string {
+  const digits = normalizeWhatsappNumber(rawNumber);
+  if (!digits) return '';
+  const cleanMsg = String(message || '').trim();
+  return cleanMsg
+    ? `https://wa.me/${digits}?text=${encodeURIComponent(cleanMsg)}`
+    : `https://wa.me/${digits}`;
+}
+
+/**
+ * Resolves display labels, safe URLs, and visibility flags from dynamic app_settings.
+ */
+export function resolveSupportContacts(
+  settings: { support_whatsapp?: unknown; support_phone?: unknown } | null | undefined,
+  message: string = WHATSAPP_SUPPORT_MESSAGE
+): ResolvedSupportContacts {
+  const whatsappRaw = String(settings?.support_whatsapp ?? '').trim();
+  const helplineRaw = String(settings?.support_phone ?? '').trim();
+
+  const whatsappDigits = normalizeWhatsappNumber(whatsappRaw);
+  const whatsappUrl = whatsappDigits ? buildWhatsappSupportUrl(whatsappDigits, message) : '';
+  const helpline = normalizeHelplineNumber(helplineRaw);
+
+  const hasWhatsapp = Boolean(whatsappDigits && whatsappUrl);
+  const hasHelpline = Boolean(helpline.display && helpline.telHref);
+
+  return {
+    whatsappRaw,
+    whatsappDisplay: hasWhatsapp ? whatsappRaw : '',
+    whatsappDigits,
+    whatsappUrl,
+    helplineRaw,
+    helplineDisplay: helpline.display,
+    helplineTelUrl: helpline.telHref,
+    hasWhatsapp,
+    hasHelpline,
+    hasAnySupport: hasWhatsapp || hasHelpline,
+  };
+}
 
 export function normalizeSupportTicketReplyHistory(
   rawHistory: unknown,

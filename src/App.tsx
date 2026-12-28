@@ -9,6 +9,7 @@ import { AndroidInstallGuide } from './components/AndroidInstallGuide';
 import { VersionHistory } from './components/VersionHistory';
 import { Sha256Verifier } from './components/Sha256Verifier';
 import { Footer } from './components/Footer';
+import { useSupportContacts } from './hooks/useSupportContacts';
 import { PublicLiveMarketSection } from './components/PublicLiveMarketSection';
 import { UserReferralDashboardModal } from './components/UserReferralDashboardModal';
 import { AdminAuthView, PendingMfaSessionState } from './components/admin/AdminAuthView';
@@ -56,6 +57,7 @@ export default function App() {
       : null
   );
   const isPasswordRecoveryRef = useRef(INITIAL_RECOVERY_ACTIVE);
+  const { contacts: supportContacts } = useSupportContacts();
   const [releases, setReleases] = useState<AppRelease[]>([]);
   const [releasesError, setReleasesError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -405,6 +407,7 @@ export default function App() {
           window.location.hash = 'admin';
         }}
         onOpenMemberPortal={() => setShowMemberPortal(true)}
+        supportContacts={supportContacts}
       />
 
       <main className="flex-1">
@@ -426,7 +429,7 @@ export default function App() {
         />
 
         {/* 3. Android Installation Guide */}
-        <AndroidInstallGuide />
+        <AndroidInstallGuide supportContacts={supportContacts} />
 
         {/* 4. Release History (Published only) */}
         <VersionHistory releases={publishedReleases} />
@@ -444,6 +447,7 @@ export default function App() {
           setIsAdminView(true);
           window.location.hash = 'admin';
         }}
+        supportContacts={supportContacts}
       />
 
       <UserReferralDashboardModal

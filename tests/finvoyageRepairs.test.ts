@@ -470,24 +470,23 @@ test('Security & Integrity: mobile-auth-bridge avoids rawMobile filter injection
   assert.match(helpDesk, /setSelectedTicket\(null\)/);
 });
 
-test('Production Alignment: WhatsApp Help & Support (+91 7439784235), finvoyage.xyz URLs, Edge CORS & payment-receipts storage', () => {
+test('Production Alignment: Dynamic Help & Support (no hardcoded numbers), finvoyage.xyz URLs, Edge CORS & payment-receipts storage', () => {
   assert.equal(OFFICIAL_WEBSITE_URL, 'https://finvoyage.xyz/');
   assert.equal(OFFICIAL_WEBSITE_HOST, 'finvoyage.xyz');
-  assert.equal(WHATSAPP_SUPPORT_NUMBER, '+91 7439784235');
+  assert.equal(WHATSAPP_SUPPORT_NUMBER, '');
   assert.equal(WHATSAPP_SUPPORT_MESSAGE, 'Hello FINVOYAGE Support, I need help with my account.');
-  assert.equal(
-    WHATSAPP_SUPPORT_URL,
-    'https://wa.me/917439784235?text=Hello%20FINVOYAGE%20Support%2C%20I%20need%20help%20with%20my%20account.'
-  );
+  assert.equal(WHATSAPP_SUPPORT_URL, '');
 
   for (const uiFile of [
     'src/components/Navbar.tsx',
     'src/components/Footer.tsx',
     'src/components/AndroidInstallGuide.tsx',
     'src/components/admin/sections/HelpDeskSection.tsx',
+    'src/components/admin/sections/AppSettingsSection.tsx',
   ]) {
     const content = readProjectFile(uiFile);
-    assert.match(content, /WHATSAPP_SUPPORT_URL/, `${uiFile} must render Help & Support WhatsApp link`);
+    assert.doesNotMatch(content, /7439784235/, `${uiFile} must never contain hardcoded support phone number`);
+    assert.doesNotMatch(content, /WHATSAPP_SUPPORT_URL/, `${uiFile} must use dynamic supportContacts instead of hardcoded URL`);
   }
 
   const androidModal = readProjectFile('src/components/admin/AndroidIntegrationModal.tsx');

@@ -9,14 +9,18 @@ import {
   Info,
   ExternalLink,
   MessageCircle,
+  Phone,
 } from 'lucide-react';
 import {
   OFFICIAL_WEBSITE_HOST,
-  WHATSAPP_SUPPORT_NUMBER,
-  WHATSAPP_SUPPORT_URL,
+  ResolvedSupportContacts,
 } from '../lib/finvoyageDomainHelpers';
 
-export const AndroidInstallGuide: React.FC = () => {
+interface AndroidInstallGuideProps {
+  supportContacts?: ResolvedSupportContacts;
+}
+
+export const AndroidInstallGuide: React.FC<AndroidInstallGuideProps> = ({ supportContacts }) => {
   const [openFaq, setOpenFaq] = useState<number | null>(null);
 
   const steps = [
@@ -174,28 +178,54 @@ export const AndroidInstallGuide: React.FC = () => {
             })}
           </div>
 
-          <div className="mt-8 bg-emerald-50 border border-emerald-200 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                <MessageCircle className="w-5 h-5" />
+          {supportContacts?.hasAnySupport && (
+            <div className="mt-8 bg-emerald-50 border border-emerald-200 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  {supportContacts.hasWhatsapp ? (
+                    <MessageCircle className="w-5 h-5" />
+                  ) : (
+                    <Phone className="w-5 h-5" />
+                  )}
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900">Help &amp; Support</h4>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Need help with installation, bookings, deposits, or your account?
+                    {supportContacts.hasWhatsapp && (
+                      <> WhatsApp: <span className="font-mono font-semibold text-slate-800">{supportContacts.whatsappDisplay}</span></>
+                    )}
+                    {supportContacts.hasWhatsapp && supportContacts.hasHelpline && ' · '}
+                    {supportContacts.hasHelpline && (
+                      <> Helpline: <span className="font-mono font-semibold text-slate-800">{supportContacts.helplineDisplay}</span></>
+                    )}
+                  </p>
+                </div>
               </div>
-              <div>
-                <h4 className="text-sm font-bold text-slate-900">Help &amp; Support</h4>
-                <p className="text-xs text-slate-600 mt-0.5">
-                  Need help with installation, bookings, deposits, or your account? Chat with FINVOYAGE Support on WhatsApp ({WHATSAPP_SUPPORT_NUMBER}).
-                </p>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {supportContacts.hasWhatsapp && (
+                  <a
+                    href={supportContacts.whatsappUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Chat on WhatsApp</span>
+                  </a>
+                )}
+                {supportContacts.hasHelpline && (
+                  <a
+                    href={supportContacts.helplineTelUrl}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-slate-800 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Phone className="w-4 h-4 text-emerald-700" />
+                    <span>Call Helpline</span>
+                  </a>
+                )}
               </div>
             </div>
-            <a
-              href={WHATSAPP_SUPPORT_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <MessageCircle className="w-4 h-4" />
-              <span>Chat on WhatsApp</span>
-            </a>
-          </div>
+          )}
         </div>
       </div>
     </section>

@@ -1,10 +1,15 @@
-import React, { useState, useEffect } from 'react';
-import { Settings, Save, CheckCircle2, ShieldAlert, Loader2, X, Database, AlertTriangle, MessageCircle } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Settings, Save, CheckCircle2, ShieldAlert, Loader2, X, Database, AlertTriangle, MessageCircle, Phone, Trash2, Lock } from 'lucide-react';
 import { AppSettings } from '../../../types/finvoyage';
-import { WHATSAPP_SUPPORT_NUMBER, WHATSAPP_SUPPORT_URL } from '../../../lib/finvoyageDomainHelpers';
+import { resolveSupportContacts } from '../../../lib/finvoyageDomainHelpers';
 import { fetchAppSettingsWithMeta, saveAppSettings } from '../../../lib/finvoyageService';
+import { emitSupportContactsUpdated, saveSupportContactsOnly } from '../../../lib/supportContactsService';
 
-export const AppSettingsSection: React.FC = () => {
+interface AppSettingsSectionProps {
+  isSuperAdmin?: boolean;
+}
+
+export const AppSettingsSection: React.FC<AppSettingsSectionProps> = ({ isSuperAdmin = false }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [seatPrice, setSeatPrice] = useState(500);
   const [drawDate, setDrawDate] = useState('2026-11-28');
@@ -18,7 +23,10 @@ export const AppSettingsSection: React.FC = () => {
   const [isMaintenance, setIsMaintenance] = useState(false);
 
   const [isSaving, setIsSaving] = useState(false);
+  const [isSavingSupport, setIsSavingSupport] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [supportSaveSuccess, setSupportSaveSuccess] = useState<string | null>(null);
+  const [supportSaveError, setSupportSaveError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showMaintenanceConfirm, setShowMaintenanceConfirm] = useState(false);
   const [dbMeta, setDbMeta] = useState<{
@@ -27,7 +35,7 @@ export const AppSettingsSection: React.FC = () => {
     error?: string;
   }>({ sourceTable: null, isLiveDb: false });
 
-  useEffect(() => {
+  const loadSettings = () => {
     fetchAppSettingsWithMeta().then(res => {
       const data = res.settings;
       setDbMeta({ sourceTable: res.sourceTable, isLiveDb: res.isLiveDb, error: res.error });
@@ -39,11 +47,70 @@ export const AppSettingsSection: React.FC = () => {
       if (data.max_deposit !== undefined) setMaxDeposit(data.max_deposit);
       setMinWithdrawal(data.min_withdrawal);
       setReferralBonus(data.referral_bonus);
-      setSupportWhatsapp(data.support_whatsapp);
-      if (data.support_phone) setSupportPhone(data.support_phone);
+      setSupportWhatsapp(data.support_whatsapp || '');
+      setSupportPhone(data.support_phone || '');
       setIsMaintenance(data.is_maintenance_mode);
     });
+  };
+
+  useEffect(() => {
+    loadSettings();
+    const handleRealtime = (event: Event) => {
+      const table = (event as CustomEvent<{ table?: string }>).detail?.table;
+      if (table === 'app_settings') {
+        loadSettings();
+      }
+    };
+    window.addEventListener('finvoyage:realtime', handleRealtime);
+    return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, []);
+
+  const previewContacts = useMemo(
+    () =>
+      resolveSupportContacts({
+        support_whatsapp: supportWhatsapp,
+        support_phone: supportPhone,
+      }),
+    [supportWhatsapp, supportPhone]
+  );
+
+  const handleSaveSupportOnly = async () => {
+    if (!isSuperAdmin) {
+      setSupportSaveError('Only Super Admin can update support contact numbers.');
+      return;
+    }
+    setIsSavingSupport(true);
+    setSupportSaveSuccess(null);
+    setSupportSaveError(null);
+
+    try {
+      const saved = await saveSupportContactsOnly({
+        support_whatsapp: supportWhatsapp.trim(),
+        support_phone: supportPhone.trim(),
+      });
+      setSupportWhatsapp(saved.support_whatsapp);
+      setSupportPhone(saved.support_phone);
+      setSettings(prev =>
+        prev
+          ? {
+              ...prev,
+              support_whatsapp: saved.support_whatsapp,
+              support_phone: saved.support_phone,
+            }
+          : prev
+      );
+      setSupportSaveSuccess(
+        !saved.support_whatsapp && !saved.support_phone
+          ? 'Both support numbers cleared and saved. Support buttons are now hidden.'
+          : 'Support contact settings saved and synced without altering other parameters.'
+      );
+      setTimeout(() => setSupportSaveSuccess(null), 4000);
+    } catch (err) {
+      setSupportSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSavingSupport(false);
+    }
+  };
 
   const executeSave = async () => {
     if (Number(seatPrice) <= 0) {
@@ -72,11 +139,24 @@ export const AppSettingsSection: React.FC = () => {
         max_deposit: Number(maxDeposit),
         min_withdrawal: Number(minWithdrawal),
         referral_bonus: Number(referralBonus),
-        support_whatsapp: supportWhatsapp.trim(),
-        support_phone: supportPhone.trim(),
+        ...(isSuperAdmin
+          ? {
+              support_whatsapp: supportWhatsapp.trim(),
+              support_phone: supportPhone.trim(),
+            }
+          : {}),
         is_maintenance_mode: isMaintenance,
       });
       setSettings(updated);
+      setSupportWhatsapp(updated.support_whatsapp || '');
+      setSupportPhone(updated.support_phone || '');
+      emitSupportContactsUpdated({
+        support_whatsapp: String(updated.support_whatsapp || '').trim(),
+        support_phone: String(updated.support_phone || '').trim(),
+        updated_at: new Date().toISOString(),
+        isLiveDb: true,
+        error: null,
+      });
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3500);
     } catch (err) {
@@ -260,54 +340,148 @@ export const AppSettingsSection: React.FC = () => {
           </div>
 
           {/* Support Contacts & Maintenance */}
-          <div className="pt-4 border-t border-slate-100">
-            <h3 className="text-xs font-bold uppercase tracking-wider mb-3 text-blue-600">
-              3. Help Channels &amp; Maintenance Control
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+          <div className="pt-4 border-t border-slate-100 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-blue-600 flex items-center gap-1.5">
+                  <span>3. Support Contact Settings (Optional)</span>
+                  {!isSuperAdmin && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                      <Lock className="w-3 h-3" />
+                      Super Admin Only
+                    </span>
+                  )}
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Both numbers are optional and may be left empty. When cleared, corresponding buttons hide automatically on Website &amp; Android APK without rebuilding.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={!isSuperAdmin || isSavingSupport || !dbMeta.isLiveDb}
+                onClick={handleSaveSupportOnly}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed self-start sm:self-auto shrink-0"
+              >
+                {isSavingSupport ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Saving Support...</span>
+                  </>
+                ) : (
+                  <>
+                    <Save className="w-3.5 h-3.5" />
+                    <span>Save Support Contacts</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {supportSaveError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium">
+                {supportSaveError}
+              </div>
+            )}
+            {supportSaveSuccess && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-bold flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{supportSaveSuccess}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-start">
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-xs font-bold text-slate-800">WhatsApp Support</label>
+                  <label className="block text-xs font-bold text-slate-800">
+                    Support WhatsApp <span className="font-normal text-slate-400">(optional)</span>
+                  </label>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSupportWhatsapp(WHATSAPP_SUPPORT_NUMBER)}
-                      className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer"
-                    >
-                      Use {WHATSAPP_SUPPORT_NUMBER}
-                    </button>
-                    <a
-                      href={WHATSAPP_SUPPORT_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700"
-                    >
-                      <MessageCircle className="w-3 h-3" />
-                      <span>Test</span>
-                    </a>
+                    {isSuperAdmin && supportWhatsapp && (
+                      <button
+                        type="button"
+                        onClick={() => setSupportWhatsapp('')}
+                        className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-rose-600 hover:text-rose-700 cursor-pointer"
+                        title="Clear WhatsApp number"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                    {previewContacts.hasWhatsapp && (
+                      <a
+                        href={previewContacts.whatsappUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700"
+                      >
+                        <MessageCircle className="w-3 h-3" />
+                        <span>Test Link</span>
+                      </a>
+                    )}
                   </div>
                 </div>
                 <input
                   type="text"
+                  disabled={!isSuperAdmin}
                   value={supportWhatsapp}
                   onChange={e => setSupportWhatsapp(e.target.value)}
-                  placeholder="Enter official WhatsApp support number"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  placeholder="Optional (leave empty to hide)"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
+                <span className="text-[10px] text-slate-500 mt-1 block">
+                  {previewContacts.hasWhatsapp
+                    ? `Normalized wa.me link: wa.me/${previewContacts.whatsappDigits}`
+                    : supportWhatsapp.trim()
+                    ? 'Invalid phone format — WhatsApp button stays hidden.'
+                    : 'Empty — WhatsApp button hidden everywhere.'}
+                </span>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-800 mb-1">Support Helpline Phone</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-bold text-slate-800">
+                    Support Helpline <span className="font-normal text-slate-400">(optional)</span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    {isSuperAdmin && supportPhone && (
+                      <button
+                        type="button"
+                        onClick={() => setSupportPhone('')}
+                        className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-rose-600 hover:text-rose-700 cursor-pointer"
+                        title="Clear Helpline number"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                    {previewContacts.hasHelpline && (
+                      <a
+                        href={previewContacts.helplineTelUrl}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700"
+                      >
+                        <Phone className="w-3 h-3" />
+                        <span>Test Call</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
                 <input
                   type="text"
+                  disabled={!isSuperAdmin}
                   value={supportPhone}
                   onChange={e => setSupportPhone(e.target.value)}
-                  placeholder="Enter official helpline phone"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  placeholder="Optional (leave empty to hide)"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
+                <span className="text-[10px] text-slate-500 mt-1 block">
+                  {previewContacts.hasHelpline
+                    ? `Call link ready: ${previewContacts.helplineTelUrl}`
+                    : supportPhone.trim()
+                    ? 'Invalid phone format — Helpline button stays hidden.'
+                    : 'Empty — Helpline call button hidden everywhere.'}
+                </span>
               </div>
 
-              <div className="pt-4 sm:pt-5">
+              <div className="pt-1 sm:pt-5">
                 <label className="flex items-start gap-3 cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50">
                   <input
                     type="checkbox"

@@ -753,7 +753,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <ActivityLogsSection />
             )}
 
-            {activeTab === 'settings' && isTabPermitted('settings') && <AppSettingsSection />}
+            {activeTab === 'settings' && isTabPermitted('settings') && (
+              <AppSettingsSection isSuperAdmin={isSuperAdmin} />
+            )}
 
             {(activeTab === 'apk_version_management' || activeTab === 'apk_releases') &&
               isSuperAdmin && (

@@ -15,10 +15,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { SupportTicket } from '../../../types/finvoyage';
-import {
-  WHATSAPP_SUPPORT_NUMBER,
-  WHATSAPP_SUPPORT_URL,
-} from '../../../lib/finvoyageDomainHelpers';
+import { useSupportContacts } from '../../../hooks/useSupportContacts';
 import {
   fetchTicketsWithDiagnostics,
   replyToSupportTicket,
@@ -31,6 +28,7 @@ interface HelpDeskSectionProps {
 }
 
 export const HelpDeskSection: React.FC<HelpDeskSectionProps> = ({ currentAdminEmail }) => {
+  const { contacts: supportContacts } = useSupportContacts();
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedTicket, setSelectedTicket] = useState<SupportTicket | null>(null);
@@ -201,16 +199,27 @@ export const HelpDeskSection: React.FC<HelpDeskSectionProps> = ({ currentAdminEm
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-          <a
-            href={WHATSAPP_SUPPORT_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold"
-          >
-            <MessageCircle className="w-4 h-4 text-emerald-600" />
-            <span>Help &amp; Support ({WHATSAPP_SUPPORT_NUMBER})</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          {supportContacts.hasWhatsapp && (
+            <a
+              href={supportContacts.whatsappUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold"
+            >
+              <MessageCircle className="w-4 h-4 text-emerald-600" />
+              <span>WhatsApp ({supportContacts.whatsappDisplay})</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          )}
+          {supportContacts.hasHelpline && (
+            <a
+              href={supportContacts.helplineTelUrl}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-800 rounded-xl text-xs font-semibold"
+            >
+              <Phone className="w-4 h-4 text-blue-600" />
+              <span>Helpline ({supportContacts.helplineDisplay})</span>
+            </a>
+          )}
 
           <button
             onClick={loadTickets}
