@@ -194,6 +194,13 @@ export interface UserProfile {
   referral_status?: 'active' | 'disabled';
   auth_user_id?: string | null;
   role?: string;
+  bio?: string | null;
+  address?: string | null;
+  nominee_name?: string | null;
+  nominee_address?: string | null;
+  nominee_relation?: string | null;
+  profile_photo_base64?: string | null;
+  cover_photo_base64?: string | null;
   created_at: string;
   last_login_at?: string;
   last_active_at?: string;
@@ -204,6 +211,10 @@ export interface UserProfile {
   referral_code_available?: boolean;
   auth_user_id_available?: boolean;
   presence_available?: boolean;
+  is_blocked_available?: boolean;
+  is_deactivated_available?: boolean;
+  is_active_available?: boolean;
+  admin_notes_available?: boolean;
 }
 
 export interface ReferralTreeNode {

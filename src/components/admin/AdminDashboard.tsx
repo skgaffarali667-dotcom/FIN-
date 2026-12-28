@@ -156,78 +156,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     let isMounted = true;
     let channel: any = null;
     let presenceInterval: number | null = null;
+    let usersFallbackInterval: number | null = null;
 
     loadAllOperationalData();
-    hasSupabaseJwtSession().then(valid => {
-      if (isMounted) setHasSupabaseJwt(valid);
-    });
 
     const supabase = getSupabase();
 
-    // Only subscribe Realtime listeners to tables confirmed in the live OpenAPI schema
+    // Only subscribe Realtime listeners to verified base tables in the live OpenAPI schema.
     if (supabase) {
-      inspectPostgrestOpenApiFull().then(fullSchema => {
-        if (!isMounted) return;
-        const exposed = new Set(fullSchema.tables.map(t => t.name));
-        const hasTable = (name: string) => !fullSchema.ok || exposed.has(name);
+      Promise.all([inspectPostgrestOpenApiFull(), hasSupabaseJwtSession()]).then(
+        ([fullSchema, jwtValid]) => {
+          if (!isMounted) return;
+          setHasSupabaseJwt(jwtValid);
 
-        // Subscribe strictly to verified base tables (Postgres Realtime does not stream events from views)
-        const bookingsWatch = ['fundora_bookings'].filter(hasTable);
-        const usersWatch = ['users'].filter(hasTable);
-        const winnersWatch = ['fundora_winners'].filter(hasTable);
-        const paymentsWatch = Array.from(
-          new Set(
-            ['payment_requests', 'fundora_withdrawals', 'fundora_bookings'].filter(hasTable)
-          )
-        );
-        const releasesWatch = hasTable('app_releases');
-        const secondaryWatch = [
-          'notifications',
-          'support_tickets',
-          'referrals',
-          'referral_commissions',
-          'referral_commission_settings',
-          'campaigns',
-          'wallet_transactions',
-          'payment_settings',
-          'app_settings',
-          'admin_users',
-          'market_sessions',
-        ].filter(hasTable);
+          const exposed = new Set(fullSchema.tables.map(t => t.name));
+          const hasTable = (name: string) => !fullSchema.ok || exposed.has(name);
 
-        if (
-          bookingsWatch.length === 0 &&
-          usersWatch.length === 0 &&
-          winnersWatch.length === 0 &&
-          paymentsWatch.length === 0 &&
-          secondaryWatch.length === 0 &&
-          !releasesWatch
-        ) {
-          setIsRealtimeActive(false);
-          return;
-        }
+          // Postgres Realtime does not stream events from views.
+          // Never subscribe to public.users; watch the base table public.fundora_users
+          // strictly for authenticated Super Admin sessions.
+          const bookingsWatch = ['fundora_bookings'].filter(hasTable);
+          const usersWatch =
+            isSuperAdmin && jwtValid && fullSchema.ok && exposed.has('fundora_users')
+              ? ['fundora_users']
+              : [];
+          const winnersWatch = ['fundora_winners'].filter(hasTable);
+          const paymentsWatch = Array.from(
+            new Set(
+              ['payment_requests', 'fundora_withdrawals', 'fundora_bookings'].filter(hasTable)
+            )
+          );
+          const releasesWatch = hasTable('app_releases');
+          const secondaryWatch = [
+            'notifications',
+            'support_tickets',
+            'referrals',
+            'referral_commissions',
+            'referral_commission_settings',
+            'campaigns',
+            'wallet_transactions',
+            'payment_settings',
+            'app_settings',
+            'admin_users',
+            'market_sessions',
+          ].filter(hasTable);
 
-        const emitRealtimeTable = (table: string) => {
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('finvoyage:realtime', { detail: { table } }));
-          }
-        };
-
-        try {
-          let builder = supabase.channel('finvoyage-admin-sync');
-          for (const tbl of bookingsWatch) {
-            builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
-              fetchSeatsWithDiagnostics().then(res => {
-                if (!isMounted) return;
-                setSeatsDiagnostic(res);
-                setSeats(res.data);
-                setLastSyncedAt(new Date().toISOString());
-                emitRealtimeTable(tbl);
-              });
-            });
-          }
-          for (const tbl of usersWatch) {
-            builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
+          const startSafeUsersPolling = () => {
+            if (usersFallbackInterval !== null || !isSuperAdmin || !jwtValid) return;
+            usersFallbackInterval = window.setInterval(() => {
+              if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
               fetchUsersWithDiagnostics().then(res => {
                 if (!isMounted) return;
                 usersRef.current = res.data;
@@ -235,58 +212,119 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 setUsers(res.data);
                 setTransactions(prev => enrichTransactionsWithUsers(prev, res.data));
                 setLastSyncedAt(new Date().toISOString());
-                emitRealtimeTable(tbl);
               });
-            });
-          }
-          for (const tbl of winnersWatch) {
-            builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
-              fetchWinnersWithDiagnostics().then(res => {
-                if (!isMounted) return;
-                setWinnersDiagnostic(res);
-                setWinners(res.data);
-                setLastSyncedAt(new Date().toISOString());
-                emitRealtimeTable(tbl);
-              });
-            });
-          }
-          for (const tbl of paymentsWatch) {
-            builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
-              fetchPaymentsWithDiagnostics().then(res => {
-                if (!isMounted) return;
-                const enriched = enrichTransactionsWithUsers(res.data, usersRef.current);
-                setPaymentsDiagnostic({ ...res, data: enriched });
-                setTransactions(enriched);
-                setLastSyncedAt(new Date().toISOString());
-                emitRealtimeTable(tbl);
-              });
-            });
-          }
-          for (const tbl of secondaryWatch) {
-            builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
-              if (!isMounted) return;
-              setLastSyncedAt(new Date().toISOString());
-              emitRealtimeTable(tbl);
-            });
-          }
-          if (releasesWatch) {
-            builder = builder.on(
-              'postgres_changes',
-              { event: '*', schema: 'public', table: 'app_releases' },
-              () => {
-                onRefreshReleases();
-                setLastSyncedAt(new Date().toISOString());
-                emitRealtimeTable('app_releases');
-              }
-            );
+            }, 60000);
+          };
+
+          if (usersWatch.length === 0) {
+            startSafeUsersPolling();
           }
 
-          channel = builder.subscribe((status: string) => {
-            if (isMounted) setIsRealtimeActive(status === 'SUBSCRIBED');
-          });
-        } catch (err) {
-          console.warn('Realtime subscription error:', err);
+          if (
+            bookingsWatch.length === 0 &&
+            usersWatch.length === 0 &&
+            winnersWatch.length === 0 &&
+            paymentsWatch.length === 0 &&
+            secondaryWatch.length === 0 &&
+            !releasesWatch
+          ) {
+            setIsRealtimeActive(false);
+            return;
+          }
+
+          const emitRealtimeTable = (table: string) => {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('finvoyage:realtime', { detail: { table } }));
+            }
+          };
+
+          try {
+            let builder = supabase.channel('finvoyage-admin-sync');
+            for (const tbl of bookingsWatch) {
+              builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
+                fetchSeatsWithDiagnostics().then(res => {
+                  if (!isMounted) return;
+                  setSeatsDiagnostic(res);
+                  setSeats(res.data);
+                  setLastSyncedAt(new Date().toISOString());
+                  emitRealtimeTable(tbl);
+                });
+              });
+            }
+            for (const tbl of usersWatch) {
+              builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
+                // Never consume raw base-table payloads (may contain password_hash).
+                // Always refresh safely through fetchUsersWithDiagnostics() on public.users.
+                fetchUsersWithDiagnostics().then(res => {
+                  if (!isMounted) return;
+                  usersRef.current = res.data;
+                  setUsersDiagnostic(res);
+                  setUsers(res.data);
+                  setTransactions(prev => enrichTransactionsWithUsers(prev, res.data));
+                  setLastSyncedAt(new Date().toISOString());
+                  emitRealtimeTable(tbl);
+                });
+              });
+            }
+            for (const tbl of winnersWatch) {
+              builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
+                fetchWinnersWithDiagnostics().then(res => {
+                  if (!isMounted) return;
+                  setWinnersDiagnostic(res);
+                  setWinners(res.data);
+                  setLastSyncedAt(new Date().toISOString());
+                  emitRealtimeTable(tbl);
+                });
+              });
+            }
+            for (const tbl of paymentsWatch) {
+              builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
+                fetchPaymentsWithDiagnostics().then(res => {
+                  if (!isMounted) return;
+                  const enriched = enrichTransactionsWithUsers(res.data, usersRef.current);
+                  setPaymentsDiagnostic({ ...res, data: enriched });
+                  setTransactions(enriched);
+                  setLastSyncedAt(new Date().toISOString());
+                  emitRealtimeTable(tbl);
+                });
+              });
+            }
+            for (const tbl of secondaryWatch) {
+              builder = builder.on('postgres_changes', { event: '*', schema: 'public', table: tbl }, () => {
+                if (!isMounted) return;
+                setLastSyncedAt(new Date().toISOString());
+                emitRealtimeTable(tbl);
+              });
+            }
+            if (releasesWatch) {
+              builder = builder.on(
+                'postgres_changes',
+                { event: '*', schema: 'public', table: 'app_releases' },
+                () => {
+                  onRefreshReleases();
+                  setLastSyncedAt(new Date().toISOString());
+                  emitRealtimeTable('app_releases');
+                }
+              );
+            }
+
+            channel = builder.subscribe((status: string) => {
+              if (!isMounted) return;
+              const subscribed = status === 'SUBSCRIBED';
+              setIsRealtimeActive(subscribed);
+              if (!subscribed && (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED')) {
+                startSafeUsersPolling();
+              }
+            });
+          } catch (err) {
+            console.warn('Realtime subscription error:', err);
+            startSafeUsersPolling();
+          }
         }
+      );
+    } else {
+      hasSupabaseJwtSession().then(valid => {
+        if (isMounted) setHasSupabaseJwt(valid);
       });
     }
 
@@ -335,11 +373,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => {
       isMounted = false;
       if (presenceInterval !== null) window.clearInterval(presenceInterval);
+      if (usersFallbackInterval !== null) window.clearInterval(usersFallbackInterval);
       if (channel && supabase) {
         supabase.removeChannel(channel);
       }
     };
-  }, []);
+  }, [isSuperAdmin]);
 
   const loadAllOperationalData = async () => {
     setIsRefreshing(true);

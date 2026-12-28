@@ -117,12 +117,11 @@ async function setupMockSupabase(
   };
 }
 
-test('Zero fundora_users references remain in executable source files or diagnostic scripts', () => {
+test('Zero fundora_users REST queries remain and AdminDashboard never subscribes to public.users view', () => {
   const filesToCheck = [
     'src/lib/finvoyageService.ts',
     'src/lib/connectionDiagnostics.ts',
     'src/lib/finvoyageDomainHelpers.ts',
-    'src/components/admin/AdminDashboard.tsx',
     'src/components/admin/SupabaseSetupTab.tsx',
     'src/components/admin/sections/DashboardSection.tsx',
     'src/components/admin/sections/LiveUsersSection.tsx',
@@ -151,7 +150,17 @@ test('Zero fundora_users references remain in executable source files or diagnos
     path.join(ROOT_DIR, 'src/components/admin/AdminDashboard.tsx'),
     'utf8'
   );
-  assert.match(adminDashboardSrc, /usersWatch = \['users'\]\.filter\(hasTable\)/);
+  assert.doesNotMatch(
+    adminDashboardSrc,
+    /usersWatch\s*=\s*\['users'\]/,
+    'AdminDashboard must not subscribe Realtime to the public.users view'
+  );
+  assert.match(
+    adminDashboardSrc,
+    /isSuperAdmin\s*&&\s*jwtValid\s*&&\s*fullSchema\.ok\s*&&\s*exposed\.has\('fundora_users'\)/,
+    'fundora_users Realtime subscription must be restricted to authenticated Super Admin sessions'
+  );
+  assert.match(adminDashboardSrc, /fetchUsersWithDiagnostics\(\)/);
   assert.match(adminDashboardSrc, /enrichTransactionsWithUsers/);
 });
 
@@ -615,4 +624,403 @@ test('doesRecordMatchUser and enrichTransactionsWithUsers link FV-prefixed and p
   assert.equal(enriched[0].user_name, 'Aarav Sharma');
   assert.equal(enriched[0].user_phone, '+91 9876543210');
   assert.equal(enriched[1].user_name, 'Aarav Sharma');
+});
+
+test('17-column public.users view excludes password columns and maps profile/nominee/photo fields safely', async () => {
+  const requestedSelects: string[] = [];
+  const repairedColumns = [
+    'id',
+    'mobile',
+    'full_name',
+    'referred_by',
+    'is_active',
+    'total_earning',
+    'role',
+    'bio',
+    'address',
+    'nominee_name',
+    'nominee_address',
+    'nominee_relation',
+    'profile_photo_base64',
+    'cover_photo_base64',
+    'created_at',
+    'referral_code',
+    'auth_user_id',
+  ];
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      const properties: Record<string, { type: string }> = {};
+      for (const col of [...repairedColumns, 'password_hash', 'password_has']) {
+        properties[col] = { type: 'string' };
+      }
+      return {
+        status: 200,
+        body: {
+          paths: { '/users': { get: {} } },
+          definitions: { users: { properties } },
+        },
+      };
+    }
+
+    if (url.includes('/rest/v1/users')) {
+      const parsed = new URL(url);
+      requestedSelects.push(parsed.searchParams.get('select') || '');
+      return {
+        status: 200,
+        body: [
+          {
+            id: 21,
+            mobile: '9876500001',
+            full_name: 'Maya Verma',
+            referred_by: 'REF100',
+            is_active: true,
+            total_earning: 1500,
+            role: 'user',
+            bio: 'Member since launch',
+            address: 'Kolkata, WB',
+            nominee_name: 'Ravi Verma',
+            nominee_address: 'Howrah, WB',
+            nominee_relation: 'Brother',
+            profile_photo_base64: 'data:image/png;base64,iVBORw0KGgo=',
+            cover_photo_base64: null,
+            created_at: '2026-11-01T10:00:00Z',
+            referral_code: 'MAYA21',
+            auth_user_id: 'uuid-maya-21',
+          },
+        ],
+        headers: { 'content-range': '0-0/1' },
+      };
+    }
+    return { status: 404, body: { message: 'Not found' } };
+  });
+
+  try {
+    const { fetchUsersWithDiagnostics, inspectPostgrestOpenApiFull } = await import(
+      '../src/lib/finvoyageService'
+    );
+    await inspectPostgrestOpenApiFull(true);
+    const res = await fetchUsersWithDiagnostics();
+    assert.equal(res.status, 'success');
+    assert.equal(res.data.length, 1);
+
+    const selectCols = (requestedSelects[0] || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    for (const col of repairedColumns) {
+      assert.ok(selectCols.includes(col), `Expected select to include ${col}`);
+    }
+    assert.ok(!selectCols.includes('password_hash'));
+    assert.ok(!selectCols.includes('password_has'));
+
+    const u = res.data[0];
+    assert.equal(u.referral_code, 'MAYA21');
+    assert.equal(u.referral_code_available, true);
+    assert.equal(u.auth_user_id, 'uuid-maya-21');
+    assert.equal(u.auth_user_id_available, true);
+    assert.equal(u.bio, 'Member since launch');
+    assert.equal(u.address, 'Kolkata, WB');
+    assert.equal(u.nominee_name, 'Ravi Verma');
+    assert.equal(u.nominee_address, 'Howrah, WB');
+    assert.equal(u.nominee_relation, 'Brother');
+    assert.equal(u.profile_photo_base64, 'data:image/png;base64,iVBORw0KGgo=');
+    assert.equal(u.cover_photo_base64, null);
+    assert.equal(u.is_blocked_available, false);
+    assert.equal(u.admin_notes_available, false);
+    assert.equal(u.wallet_balance_available, false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('OpenAPI failure uses safe fallback columns including referral_code and auth_user_id without password columns', async () => {
+  const selectsSeen: string[] = [];
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return { status: 401, body: { message: 'OpenAPI unauthorized' } };
+    }
+    if (url.includes('/rest/v1/users')) {
+      const parsed = new URL(url);
+      selectsSeen.push(parsed.searchParams.get('select') || '');
+      return {
+        status: 200,
+        body: [
+          {
+            id: 42,
+            mobile: '9999988888',
+            full_name: 'Fallback User',
+            referred_by: 'ROOT01',
+            is_active: true,
+            total_earning: 250,
+            role: 'user',
+            created_at: '2026-12-01T00:00:00Z',
+            referral_code: 'FALL42',
+            auth_user_id: 'auth-42',
+          },
+        ],
+        headers: { 'content-range': '0-0/1' },
+      };
+    }
+    return { status: 404, body: { message: 'Not found' } };
+  });
+
+  try {
+    const { fetchUsersWithDiagnostics, inspectPostgrestOpenApiFull } = await import(
+      '../src/lib/finvoyageService'
+    );
+    await inspectPostgrestOpenApiFull(true);
+    const res = await fetchUsersWithDiagnostics();
+    assert.equal(res.status, 'success');
+    const cols = (selectsSeen[0] || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    assert.deepEqual(cols, [
+      'id',
+      'mobile',
+      'full_name',
+      'referred_by',
+      'is_active',
+      'total_earning',
+      'role',
+      'created_at',
+      'referral_code',
+      'auth_user_id',
+    ]);
+    assert.ok(!cols.includes('password_hash'));
+    assert.ok(!cols.includes('password_has'));
+    assert.equal(res.data[0].referral_code, 'FALL42');
+    assert.equal(res.data[0].auth_user_id, 'auth-42');
+    assert.equal(res.data[0].bio, undefined);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('OpenAPI failure: toggleUserDeactivation updates only is_active; block, notes, and wallet fail unavailable with zero writes', async () => {
+  const superAdminId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const superAdminEmail = 'skimraiali786@gmail.com';
+  const superJwt = createFakeJwt({ sub: superAdminId, email: superAdminEmail, aal: 'aal2' });
+
+  const userPatches: Record<string, unknown>[] = [];
+  const userSelects: string[] = [];
+  let walletRpcCalls = 0;
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/auth/v1/token?grant_type=password') || url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          access_token: superJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'super-ref',
+          user: {
+            id: superAdminId,
+            email: superAdminEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Super Admin' },
+            factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return { status: 200, body: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }] };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      return { status: 204, body: {} };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return { status: 500, body: { message: 'OpenAPI unavailable' } };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: {
+          id: superAdminId,
+          identifier: superAdminEmail,
+          full_name: 'Super Admin',
+          role: 'super_admin',
+          permissions: { users: true, wallets: true },
+          is_active: true,
+        },
+      };
+    }
+    if (url.includes('/rest/v1/rpc/adjust_fundora_wallet_atomic')) {
+      walletRpcCalls++;
+      return { status: 404, body: { message: 'Not found' } };
+    }
+    if (url.includes('/rest/v1/users')) {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'PATCH') {
+        userPatches.push(JSON.parse(String(init?.body || '{}')));
+        return { status: 200, body: [] };
+      }
+      userSelects.push(new URL(url).searchParams.get('select') || '');
+      return { status: 200, body: { id: 15, is_active: true } };
+    }
+    if (url.includes('/rest/v1/admin_activity_logs')) {
+      return { status: 201, body: [] };
+    }
+    return { status: 200, body: [] };
+  });
+
+  try {
+    const { signInAdmin } = await import('../src/lib/authService');
+    const {
+      toggleUserDeactivation,
+      toggleUserBlockStatus,
+      updateUserAdminNotes,
+      adjustUserWallet,
+      inspectPostgrestOpenApiFull,
+    } = await import('../src/lib/finvoyageService');
+
+    const login = await signInAdmin(superAdminEmail, 'SuperPass#2026');
+    assert.equal(login.success, true);
+
+    await inspectPostgrestOpenApiFull(true);
+
+    // Block and Admin Notes must throw unavailable and perform zero PATCH calls
+    await assert.rejects(
+      () => toggleUserBlockStatus('15', true),
+      /unavailable/i
+    );
+    await assert.rejects(
+      () => updateUserAdminNotes('15', 'KYC checked'),
+      /unavailable/i
+    );
+    assert.equal(userPatches.length, 0, 'Block and Admin Notes must not write when schema is unverified');
+
+    // Wallet adjustment must fail closed with zero fake updates
+    await assert.rejects(
+      () => adjustUserWallet('15', 100, 'Test credit', 'credit', 'ref-1'),
+      /adjust_fundora_wallet_atomic/i
+    );
+    assert.equal(walletRpcCalls, 0);
+    assert.equal(userPatches.length, 0);
+
+    // Deactivation & reactivation must send ONLY is_active (no is_deactivated, no updated_at)
+    await toggleUserDeactivation('15', true);
+    await toggleUserDeactivation('15', false);
+    assert.equal(userPatches.length, 2);
+    assert.deepEqual(userPatches[0], { is_active: false });
+    assert.deepEqual(userPatches[1], { is_active: true });
+    assert.ok(userSelects.every(s => !s.includes('is_deactivated') && !s.includes('updated_at')));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('17-column verified schema without is_blocked or admin_notes rejects block and admin notes honestly', async () => {
+  const superAdminId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const superAdminEmail = 'skimraiali786@gmail.com';
+  const superJwt = createFakeJwt({ sub: superAdminId, email: superAdminEmail, aal: 'aal2' });
+  const userPatches: Record<string, unknown>[] = [];
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/auth/v1/token?grant_type=password') || url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          access_token: superJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'super-ref',
+          user: {
+            id: superAdminId,
+            email: superAdminEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Super Admin' },
+            factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return { status: 200, body: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }] };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      return { status: 204, body: {} };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          paths: { '/users': { get: {} }, '/admin_users': { get: {} } },
+          definitions: {
+            users: {
+              properties: {
+                id: { type: 'integer' },
+                mobile: { type: 'string' },
+                full_name: { type: 'string' },
+                referred_by: { type: 'string' },
+                is_active: { type: 'boolean' },
+                total_earning: { type: 'number' },
+                role: { type: 'string' },
+                bio: { type: 'string' },
+                address: { type: 'string' },
+                nominee_name: { type: 'string' },
+                nominee_address: { type: 'string' },
+                nominee_relation: { type: 'string' },
+                profile_photo_base64: { type: 'string' },
+                cover_photo_base64: { type: 'string' },
+                created_at: { type: 'string' },
+                referral_code: { type: 'string' },
+                auth_user_id: { type: 'string' },
+              },
+            },
+            admin_users: {
+              properties: {
+                id: { type: 'string' },
+                identifier: { type: 'string' },
+                role: { type: 'string' },
+                permissions: { type: 'object' },
+                is_active: { type: 'boolean' },
+              },
+            },
+          },
+        },
+      };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: {
+          id: superAdminId,
+          identifier: superAdminEmail,
+          full_name: 'Super Admin',
+          role: 'super_admin',
+          permissions: { users: true },
+          is_active: true,
+        },
+      };
+    }
+    if (url.includes('/rest/v1/users') && (init?.method || 'GET').toUpperCase() === 'PATCH') {
+      userPatches.push(JSON.parse(String(init?.body || '{}')));
+      return { status: 200, body: [] };
+    }
+    return { status: 200, body: [] };
+  });
+
+  try {
+    const { signInAdmin } = await import('../src/lib/authService');
+    const { toggleUserBlockStatus, updateUserAdminNotes, inspectPostgrestOpenApiFull } =
+      await import('../src/lib/finvoyageService');
+
+    const login = await signInAdmin(superAdminEmail, 'SuperPass#2026');
+    assert.equal(login.success, true);
+
+    await inspectPostgrestOpenApiFull(true);
+
+    await assert.rejects(() => toggleUserBlockStatus('15', true), /is_blocked/i);
+    await assert.rejects(() => updateUserAdminNotes('15', 'Note'), /admin_notes/i);
+    assert.equal(userPatches.length, 0);
+  } finally {
+    await cleanup();
+  }
 });

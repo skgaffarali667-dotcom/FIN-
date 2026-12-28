@@ -245,6 +245,8 @@ const SAFE_FALLBACK_COLUMNS: Record<string, string[]> = {
     'total_earning',
     'role',
     'created_at',
+    'referral_code',
+    'auth_user_id',
   ],
   admin_users: [
     'id',
@@ -1694,6 +1696,38 @@ function mapRawUserRow(row: any): {
           : 'active',
       auth_user_id: row.auth_user_id ? String(row.auth_user_id) : null,
       role,
+      bio: 'bio' in row ? (row.bio === null ? null : String(row.bio)) : undefined,
+      address: 'address' in row ? (row.address === null ? null : String(row.address)) : undefined,
+      nominee_name:
+        'nominee_name' in row
+          ? row.nominee_name === null
+            ? null
+            : String(row.nominee_name)
+          : undefined,
+      nominee_address:
+        'nominee_address' in row
+          ? row.nominee_address === null
+            ? null
+            : String(row.nominee_address)
+          : undefined,
+      nominee_relation:
+        'nominee_relation' in row
+          ? row.nominee_relation === null
+            ? null
+            : String(row.nominee_relation)
+          : undefined,
+      profile_photo_base64:
+        'profile_photo_base64' in row
+          ? row.profile_photo_base64 === null
+            ? null
+            : String(row.profile_photo_base64)
+          : undefined,
+      cover_photo_base64:
+        'cover_photo_base64' in row
+          ? row.cover_photo_base64 === null
+            ? null
+            : String(row.cover_photo_base64)
+          : undefined,
       created_at: String(createdAt),
       last_login_at: lastLoginAt ? String(lastLoginAt) : undefined,
       last_active_at: rawHeartbeat ? String(rawHeartbeat) : undefined,
@@ -1704,6 +1738,11 @@ function mapRawUserRow(row: any): {
       referral_code_available: referralCodeAvailable,
       auth_user_id_available: authUserIdAvailable,
       presence_available: presenceAvailable,
+      is_blocked_available:
+        'is_blocked' in row || 'blocked' in row || 'account_status' in row || 'status' in row,
+      is_deactivated_available: 'is_deactivated' in row,
+      is_active_available: 'is_active' in row,
+      admin_notes_available: 'admin_notes' in row,
     },
   };
 }
@@ -1946,9 +1985,16 @@ export async function toggleUserBlockStatus(userId: string, shouldBlock: boolean
 
   const targetTable = activeResolvedUsersTable || 'users';
   const tableInfo = await getExposedTableInfo(targetTable);
-  if (tableInfo.checked && !tableInfo.columns.includes('is_blocked')) {
+  const schemaVerified = tableInfo.checked && tableInfo.exists && tableInfo.columns.length > 0;
+
+  if (!schemaVerified) {
     throw new Error(
-      `Column "is_blocked" is not present on public.${targetTable}. Run the user lifecycle migration before suspending or unblocking users.`
+      `User suspension is unavailable: schema columns for public.${targetTable} could not be verified.`
+    );
+  }
+  if (!tableInfo.columns.includes('is_blocked')) {
+    throw new Error(
+      `User suspension is unavailable: column "is_blocked" is not present on public.${targetTable}.`
     );
   }
 
@@ -1959,12 +2005,11 @@ export async function toggleUserBlockStatus(userId: string, shouldBlock: boolean
     .maybeSingle();
 
   const payload: Record<string, any> = { is_blocked: shouldBlock };
-  if (tableInfo.columns.length === 0 || tableInfo.columns.includes('updated_at')) {
+  if (tableInfo.columns.includes('updated_at')) {
     payload.updated_at = new Date().toISOString();
   }
 
-  const { filtered } = await filterPayloadToExistingColumns(targetTable, payload);
-  const { error } = await supabase.from(targetTable).update(filtered).eq('id', userId);
+  const { error } = await supabase.from(targetTable).update(payload).eq('id', userId);
 
   if (error) {
     throw new Error(`Failed to update user block status in public.${targetTable}: ${error.message}`);
@@ -1976,7 +2021,7 @@ export async function toggleUserBlockStatus(userId: string, shouldBlock: boolean
     targetId: userId,
     details: `${shouldBlock ? 'Suspended' : 'Restored'} user account ${userId}`,
     beforeData: beforeRow ? { is_blocked: beforeRow.is_blocked } : null,
-    afterData: filtered,
+    afterData: payload,
   });
 }
 
@@ -1988,12 +2033,17 @@ export async function toggleUserDeactivation(userId: string, deactivate: boolean
 
   const targetTable = activeResolvedUsersTable || 'users';
   const tableInfo = await getExposedTableInfo(targetTable);
-  const hasIsDeactivated = !tableInfo.checked || tableInfo.columns.includes('is_deactivated');
-  const hasIsActive = tableInfo.columns.includes('is_active');
+  const schemaVerified = tableInfo.checked && tableInfo.exists && tableInfo.columns.length > 0;
 
-  if (tableInfo.checked && !hasIsDeactivated && !hasIsActive) {
+  // Fail-safe: when OpenAPI inspection fails or returns no verified columns,
+  // never assume optional columns (is_deactivated / updated_at) exist — update only is_active.
+  const hasIsDeactivated = schemaVerified && tableInfo.columns.includes('is_deactivated');
+  const hasIsActive = schemaVerified ? tableInfo.columns.includes('is_active') : true;
+  const hasUpdatedAt = schemaVerified && tableInfo.columns.includes('updated_at');
+
+  if (schemaVerified && !hasIsDeactivated && !hasIsActive) {
     throw new Error(
-      `Neither "is_deactivated" nor "is_active" column is present on public.${targetTable}.`
+      `Account activation/deactivation is unavailable: neither "is_deactivated" nor "is_active" column is present on public.${targetTable}.`
     );
   }
 
@@ -2015,12 +2065,11 @@ export async function toggleUserDeactivation(userId: string, deactivate: boolean
   if (hasIsActive) {
     payload.is_active = !deactivate;
   }
-  if (tableInfo.columns.length === 0 || tableInfo.columns.includes('updated_at')) {
+  if (hasUpdatedAt) {
     payload.updated_at = new Date().toISOString();
   }
 
-  const { filtered } = await filterPayloadToExistingColumns(targetTable, payload);
-  const { error } = await supabase.from(targetTable).update(filtered).eq('id', userId);
+  const { error } = await supabase.from(targetTable).update(payload).eq('id', userId);
 
   if (error) {
     throw new Error(
@@ -2039,7 +2088,7 @@ export async function toggleUserDeactivation(userId: string, deactivate: boolean
           ...(hasIsActive ? { is_active: beforeObj.is_active } : {}),
         }
       : null,
-    afterData: filtered,
+    afterData: payload,
   });
 }
 
@@ -2050,15 +2099,25 @@ export async function updateUserAdminNotes(userId: string, notes: string): Promi
   if (!supabase) throw new Error('Supabase client not connected');
 
   const targetTable = activeResolvedUsersTable || 'users';
-  const { filtered, knownColumns } = await filterPayloadToExistingColumns(targetTable, {
-    admin_notes: notes.trim(),
-    updated_at: new Date().toISOString(),
-  });
+  const tableInfo = await getExposedTableInfo(targetTable);
+  const schemaVerified = tableInfo.checked && tableInfo.exists && tableInfo.columns.length > 0;
 
-  if (knownColumns.length > 0 && !('admin_notes' in filtered)) {
+  if (!schemaVerified) {
     throw new Error(
-      `Column "admin_notes" is not yet present on public.${targetTable}.`
+      `Admin Notes are unavailable: schema columns for public.${targetTable} could not be verified.`
     );
+  }
+  if (!tableInfo.columns.includes('admin_notes')) {
+    throw new Error(
+      `Admin Notes are unavailable: column "admin_notes" is not present on public.${targetTable}.`
+    );
+  }
+
+  const payload: Record<string, any> = {
+    admin_notes: notes.trim(),
+  };
+  if (tableInfo.columns.includes('updated_at')) {
+    payload.updated_at = new Date().toISOString();
   }
 
   const { data: beforeRow } = await supabase
@@ -2067,7 +2126,7 @@ export async function updateUserAdminNotes(userId: string, notes: string): Promi
     .eq('id', userId)
     .maybeSingle();
 
-  const { error } = await supabase.from(targetTable).update(filtered).eq('id', userId);
+  const { error } = await supabase.from(targetTable).update(payload).eq('id', userId);
 
   if (error) {
     throw new Error(

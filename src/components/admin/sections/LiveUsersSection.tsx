@@ -57,6 +57,18 @@ interface LiveUsersSectionProps {
   onRefresh: () => void;
 }
 
+function getSafeImageSrc(value?: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) return trimmed;
+  if (/^https:\/\//i.test(trimmed)) return trimmed;
+  if (/^[A-Za-z0-9+/=\s]{64,}$/.test(trimmed)) {
+    return `data:image/jpeg;base64,${trimmed.replace(/\s+/g, '')}`;
+  }
+  return null;
+}
+
 function downloadUsersCsv(rows: UserProfile[]) {
   const headers = [
     'ID',
@@ -207,6 +219,15 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
     (referralsResult.status === 'success' ||
       (referralsResult.status === 'empty' && !users.some(u => Boolean(u.referred_by))));
 
+  const detectedUserCols = usersDiagnostic?.detectedColumns || [];
+  const userSchemaDetected = detectedUserCols.length > 0;
+  const blockSupported = userSchemaDetected
+    ? detectedUserCols.includes('is_blocked')
+    : users.some(u => u.is_blocked_available);
+  const adminNotesSupported = userSchemaDetected
+    ? detectedUserCols.includes('admin_notes')
+    : users.some(u => u.admin_notes_available);
+
   const countUserMetrics = (user: UserProfile) => {
     const uDeposits = transactions.filter(
       t => (t.type === 'deposit' || t.type === 'booking') && doesRecordMatchUser(user, t)
@@ -271,6 +292,13 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
 
   const handleSaveNotes = async () => {
     if (!selectedUserForView) return;
+    if (!adminNotesSupported) {
+      setFeedback({
+        type: 'error',
+        message: 'Admin Notes are unavailable: column "admin_notes" is not present on public.users.',
+      });
+      return;
+    }
     setIsSavingNotes(true);
     setFeedback(null);
     try {
@@ -294,6 +322,14 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
   const handleWalletAdjustSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedUserForWallet || !adjustAmount || adjustAmount <= 0) return;
+    if (!selectedUserForWallet.wallet_balance_available) {
+      setFeedback({
+        type: 'error',
+        message:
+          'Wallet adjustment is unavailable: wallet_balance column and atomic RPC adjust_fundora_wallet_atomic are not verified on Supabase.',
+      });
+      return;
+    }
 
     const cleanReason = adjustReason.trim() || 'Admin Manual Adjustment';
     const delta = adjustType === 'credit' ? Number(adjustAmount) : -Number(adjustAmount);
@@ -689,18 +725,27 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                               </button>
 
                               <button
+                                disabled={!blockSupported}
                                 onClick={() =>
                                   setConfirmAction({
                                     user,
                                     kind: user.is_blocked ? 'unsuspend' : 'suspend',
                                   })
                                 }
-                                className={`p-1.5 rounded-lg border text-xs transition-colors cursor-pointer ${
-                                  user.is_blocked
-                                    ? 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
-                                    : 'border-rose-200 text-rose-600 hover:bg-rose-50'
+                                className={`p-1.5 rounded-lg border text-xs transition-colors ${
+                                  !blockSupported
+                                    ? 'border-slate-200 text-slate-300 cursor-not-allowed'
+                                    : user.is_blocked
+                                    ? 'border-emerald-200 text-emerald-700 hover:bg-emerald-50 cursor-pointer'
+                                    : 'border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer'
                                 }`}
-                                title={user.is_blocked ? 'Unsuspend user account' : 'Suspend user account'}
+                                title={
+                                  !blockSupported
+                                    ? 'Suspend unavailable — is_blocked column not present on public.users'
+                                    : user.is_blocked
+                                    ? 'Unsuspend user account'
+                                    : 'Suspend user account'
+                                }
                               >
                                 {user.is_blocked ? (
                                   <Unlock className="w-3.5 h-3.5" />
@@ -756,9 +801,17 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
           <div className="bg-white rounded-2xl p-6 sm:p-8 max-w-3xl w-full border border-slate-200 shadow-xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center font-bold text-sm">
-                  {(selectedUserForView.full_name || 'U').charAt(0).toUpperCase()}
-                </div>
+                {getSafeImageSrc(selectedUserForView.profile_photo_base64) ? (
+                  <img
+                    src={getSafeImageSrc(selectedUserForView.profile_photo_base64)!}
+                    alt={selectedUserForView.full_name || 'User profile'}
+                    className="w-10 h-10 rounded-xl object-cover border border-slate-200"
+                  />
+                ) : (
+                  <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center font-bold text-sm">
+                    {(selectedUserForView.full_name || 'U').charAt(0).toUpperCase()}
+                  </div>
+                )}
                 <div>
                   <h3 className="text-base font-bold text-slate-900">
                     {selectedUserForView.full_name || 'Registered User'}
@@ -874,25 +927,89 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                   </div>
                 </div>
 
+                {getSafeImageSrc(selectedUserForView.cover_photo_base64) && (
+                  <div className="rounded-xl overflow-hidden border border-slate-200 h-28 bg-slate-100">
+                    <img
+                      src={getSafeImageSrc(selectedUserForView.cover_photo_base64)!}
+                      alt="User cover"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                )}
+
+                {/* Profile & Nominee Details */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-slate-50 rounded-xl border border-slate-100">
+                  <div>
+                    <span className="text-slate-400 block mb-0.5">Bio</span>
+                    <span className="font-medium text-slate-800 whitespace-pre-wrap">
+                      {selectedUserForView.bio && selectedUserForView.bio.trim()
+                        ? selectedUserForView.bio
+                        : 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block mb-0.5">Address</span>
+                    <span className="font-medium text-slate-800 whitespace-pre-wrap">
+                      {selectedUserForView.address && selectedUserForView.address.trim()
+                        ? selectedUserForView.address
+                        : 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block mb-0.5">Nominee Name</span>
+                    <span className="font-semibold text-slate-800">
+                      {selectedUserForView.nominee_name && selectedUserForView.nominee_name.trim()
+                        ? selectedUserForView.nominee_name
+                        : 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block mb-0.5">Nominee Relation</span>
+                    <span className="font-medium text-slate-800">
+                      {selectedUserForView.nominee_relation && selectedUserForView.nominee_relation.trim()
+                        ? selectedUserForView.nominee_relation
+                        : 'Not provided'}
+                    </span>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <span className="text-slate-400 block mb-0.5">Nominee Address</span>
+                    <span className="font-medium text-slate-800 whitespace-pre-wrap">
+                      {selectedUserForView.nominee_address && selectedUserForView.nominee_address.trim()
+                        ? selectedUserForView.nominee_address
+                        : 'Not provided'}
+                    </span>
+                  </div>
+                </div>
+
                 {/* Admin Notes */}
                 <div className="pt-2 border-t border-slate-100">
                   <label className="font-bold text-slate-800 flex items-center gap-1.5 mb-2">
                     <FileText className="w-3.5 h-3.5 text-blue-600" />
                     <span>Internal Admin Notes</span>
                   </label>
+                  {!adminNotesSupported && (
+                    <div className="mb-2 p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
+                      Unavailable — column <code className="font-mono font-semibold">admin_notes</code> is not present on <code className="font-mono font-semibold">public.users</code>.
+                    </div>
+                  )}
                   <textarea
                     rows={3}
                     value={adminNotesDraft}
+                    disabled={!adminNotesSupported}
                     onChange={e => setAdminNotesDraft(e.target.value)}
-                    placeholder="Record verification remarks, KYC status, or payout support context..."
-                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder={
+                      adminNotesSupported
+                        ? 'Record verification remarks, KYC status, or payout support context...'
+                        : 'Admin notes unavailable on current schema'
+                    }
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                   />
                   <div className="mt-2 flex justify-end">
                     <button
                       type="button"
-                      disabled={isSavingNotes}
+                      disabled={isSavingNotes || !adminNotesSupported}
                       onClick={handleSaveNotes}
-                      className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer disabled:opacity-60"
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {isSavingNotes ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
                       <span>Save Admin Notes</span>
@@ -1030,9 +1147,9 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
             </h3>
             <p className="text-slate-600 leading-relaxed">
               {confirmAction.kind === 'deactivate'
-                ? `Deactivating ${confirmAction.user.full_name || confirmAction.user.id} blocks new sessions while keeping all wallet balances, bookings, and history intact. You can reactivate this account anytime.`
+                ? `Deactivating ${confirmAction.user.full_name || confirmAction.user.id} sets is_active = false on public.${usersDiagnostic?.tableProbed || 'users'} while keeping all history intact. You can reactivate this account anytime.`
                 : confirmAction.kind === 'activate'
-                ? `Reactivating ${confirmAction.user.full_name || confirmAction.user.id} restores standard APK login access.`
+                ? `Reactivating ${confirmAction.user.full_name || confirmAction.user.id} sets is_active = true on public.${usersDiagnostic?.tableProbed || 'users'}.`
                 : confirmAction.kind === 'suspend'
                 ? `Suspending ${confirmAction.user.full_name || confirmAction.user.id} flags is_blocked = true immediately in public.${usersDiagnostic?.tableProbed || 'users'}.`
                 : `Restoring ${confirmAction.user.full_name || confirmAction.user.id} clears the suspension lock.`}
@@ -1083,6 +1200,12 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
               ).
             </p>
 
+            {!selectedUserForWallet.wallet_balance_available && (
+              <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
+                Wallet adjustment is unavailable until <code className="font-mono font-semibold">wallet_balance</code> and the atomic RPC <code className="font-mono font-semibold">adjust_fundora_wallet_atomic</code> are verified on Supabase. No balance changes will be simulated.
+              </div>
+            )}
+
             <form onSubmit={handleWalletAdjustSubmit} className="space-y-4">
               <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-lg">
                 <button
@@ -1113,10 +1236,11 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                   type="number"
                   required
                   min={1}
+                  disabled={!selectedUserForWallet.wallet_balance_available}
                   value={adjustAmount}
                   onChange={e => setAdjustAmount(e.target.value ? Number(e.target.value) : '')}
                   placeholder="e.g. 500"
-                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
                 />
               </div>
 
@@ -1125,10 +1249,11 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                 <input
                   type="text"
                   required
+                  disabled={!selectedUserForWallet.wallet_balance_available}
                   value={adjustReason}
                   onChange={e => setAdjustReason(e.target.value)}
                   placeholder="e.g. Deposit verified / Winner prize credit"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
                 />
               </div>
 
@@ -1145,8 +1270,8 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isAdjusting}
-                  className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+                  disabled={isAdjusting || !selectedUserForWallet.wallet_balance_available}
+                  className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
                 >
                   {isAdjusting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
                   <span>Execute {adjustType === 'credit' ? 'Credit' : 'Debit'}</span>
