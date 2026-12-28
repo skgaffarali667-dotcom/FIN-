@@ -13,8 +13,10 @@ export const VersionHistory: React.FC<VersionHistoryProps> = ({ releases }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Filter ONLY published releases (never expose drafts)
-  const publishedReleases = releases.filter(r => r.is_published);
+  // Filter ONLY published releases for the official Android package (never expose drafts)
+  const publishedReleases = releases.filter(
+    r => r.is_published && r.package_name === 'com.aistudio.finvoyage.bktix'
+  );
 
   const filtered = publishedReleases.filter(r => {
     const q = searchTerm.toLowerCase();

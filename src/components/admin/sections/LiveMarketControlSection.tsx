@@ -538,6 +538,16 @@ export const LiveMarketControlSection: React.FC<LiveMarketControlSectionProps> =
       if (cancelled || !isMountedRef.current || !schema.ready) return;
 
       let builder = supabase.channel('finvoyage-live-market-admin');
+      builder = builder.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'market_settings' },
+        () => {
+          fetchLiveMarketState().then(res => {
+            if (!isMountedRef.current || !res.snapshot) return;
+            setSnapshot(res.snapshot);
+          });
+        }
+      );
       if (schema.hasSessionsTable) {
         builder = builder.on(
           'postgres_changes',
@@ -546,6 +556,7 @@ export const LiveMarketControlSection: React.FC<LiveMarketControlSectionProps> =
             fetchLiveMarketState().then(res => {
               if (!isMountedRef.current || !res.snapshot) return;
               setSnapshot(prev => {
+                if (prev && prev.market_enabled !== res.snapshot?.market_enabled) return res.snapshot;
                 if (!prev?.session || !res.snapshot?.session) return res.snapshot;
                 return shouldApplyMarketUpdate(prev.session, res.snapshot.session) ? res.snapshot : prev;
               });

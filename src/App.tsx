@@ -9,6 +9,7 @@ import { AndroidInstallGuide } from './components/AndroidInstallGuide';
 import { VersionHistory } from './components/VersionHistory';
 import { Sha256Verifier } from './components/Sha256Verifier';
 import { Footer } from './components/Footer';
+import { PublicLiveMarketSection } from './components/PublicLiveMarketSection';
 import { UserReferralDashboardModal } from './components/UserReferralDashboardModal';
 import { AdminAuthView, PendingMfaSessionState } from './components/admin/AdminAuthView';
 import { AdminDashboard } from './components/admin/AdminDashboard';
@@ -260,15 +261,23 @@ export default function App() {
     }
   };
 
+  // Strictly published official releases for public portal components (defense-in-depth)
+  const publishedReleases = useMemo(
+    () =>
+      releases.filter(
+        r => r.is_published && r.package_name === 'com.aistudio.finvoyage.bktix'
+      ),
+    [releases]
+  );
+
   // Find latest published release
   const latestPublishedRelease = useMemo(() => {
-    const published = releases.filter(r => r.is_published);
-    if (published.length === 0) return null;
-    const markedLatest = published.find(r => r.is_latest);
+    if (publishedReleases.length === 0) return null;
+    const markedLatest = publishedReleases.find(r => r.is_latest);
     if (markedLatest) return markedLatest;
     // Otherwise sort by version code descending
-    return [...published].sort((a, b) => b.version_code - a.version_code)[0];
-  }, [releases]);
+    return [...publishedReleases].sort((a, b) => b.version_code - a.version_code)[0];
+  }, [publishedReleases]);
 
   const handleDownloadClick = () => {
     if (latestPublishedRelease) {
@@ -407,6 +416,9 @@ export default function App() {
           onScrollToVerify={() => scrollToSection('verify')}
         />
 
+        {/* 1B. Live Trading Market (Strictly Read-Only Public Feed) */}
+        <PublicLiveMarketSection />
+
         {/* 2. What's New / Changelog */}
         <WhatsNewSection
           release={latestPublishedRelease}
@@ -417,12 +429,12 @@ export default function App() {
         <AndroidInstallGuide />
 
         {/* 4. Release History (Published only) */}
-        <VersionHistory releases={releases} />
+        <VersionHistory releases={publishedReleases} />
 
-        {/* 5. Cryptographic SHA-256 Verifier */}
+        {/* 5. Cryptographic SHA-256 Verifier (Published only) */}
         <Sha256Verifier
           latestRelease={latestPublishedRelease}
-          allReleases={releases}
+          allReleases={publishedReleases}
         />
       </main>
 

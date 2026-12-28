@@ -2,6 +2,9 @@
  * Utility functions for APK validation, SHA-256 hashing, and file formatting.
  */
 
+export const APK_PACKAGE_NAME = 'com.aistudio.finvoyage.bktix';
+export const MAX_APK_SIZE_BYTES = 314572800; // 300 MB
+
 export async function calculateSha256(file: File | Blob): Promise<string> {
   const arrayBuffer = await file.arrayBuffer();
   const hashBuffer = await crypto.subtle.digest('SHA-256', arrayBuffer);
@@ -39,6 +42,11 @@ export interface ApkBinaryChecks {
   entryCount: number;
 }
 
+export function isDebugApkFilename(fileName: string): boolean {
+  const lower = String(fileName || '').trim().toLowerCase();
+  return /(^|[-_.])debug\.apk$/i.test(lower) || /[-_.](unsigned|debuggable)[-_.]/.test(lower);
+}
+
 export async function validateApkFile(file: File): Promise<{
   isValid: boolean;
   errorMessage?: string;
@@ -55,10 +63,25 @@ export async function validateApkFile(file: File): Promise<{
     };
   }
 
+  if (isDebugApkFilename(name)) {
+    return {
+      isValid: false,
+      errorMessage:
+        'Debug APK rejected: Do not upload debug or unsigned builds as production releases. Build and sign a release APK with the existing production keystore for com.aistudio.finvoyage.bktix.',
+    };
+  }
+
   if (file.size < 1024) {
     return {
       isValid: false,
       errorMessage: 'The APK file is unusually small (under 1 KB) and appears corrupt.',
+    };
+  }
+
+  if (file.size > MAX_APK_SIZE_BYTES) {
+    return {
+      isValid: false,
+      errorMessage: 'The APK file exceeds the 300 MB maximum allowed upload size.',
     };
   }
 
@@ -127,6 +150,7 @@ export async function validateApkFile(file: File): Promise<{
   let hasManifest = false;
   let hasDexOrResources = false;
   let hasV1Signature = false;
+  let v1SigLocalOffsets: { localHeaderOffset: number; compressedSize: number; method: number }[] = [];
 
   while (pos + 46 <= cdBytes.length) {
     if (
@@ -138,9 +162,12 @@ export async function validateApkFile(file: File): Promise<{
       break;
     }
 
+    const method = cdView.getUint16(pos + 10, true);
+    const compressedSize = cdView.getUint32(pos + 20, true);
     const nameLen = cdView.getUint16(pos + 28, true);
     const extraLen = cdView.getUint16(pos + 30, true);
     const commentLen = cdView.getUint16(pos + 32, true);
+    const localHeaderOffset = cdView.getUint32(pos + 42, true);
     if (pos + 46 + nameLen > cdBytes.length) break;
 
     const entryName = decoder.decode(cdBytes.subarray(pos + 46, pos + 46 + nameLen));
@@ -152,9 +179,42 @@ export async function validateApkFile(file: File): Promise<{
       hasDexOrResources = true;
     } else if (/^META-INF\/.+\.(RSA|DSA|EC)$/i.test(entryName)) {
       hasV1Signature = true;
+      v1SigLocalOffsets.push({ localHeaderOffset, compressedSize, method });
     }
 
     pos += 46 + nameLen + extraLen + commentLen;
+  }
+
+  // Reject v1 JAR signatures whose embedded X.509 cert contains "Android Debug"
+  for (const sigEntry of v1SigLocalOffsets) {
+    if (
+      sigEntry.method === 0 &&
+      sigEntry.compressedSize > 0 &&
+      sigEntry.compressedSize <= 256 * 1024 &&
+      sigEntry.localHeaderOffset + 30 < file.size
+    ) {
+      const lfhBuf = await file
+        .slice(sigEntry.localHeaderOffset, sigEntry.localHeaderOffset + 30)
+        .arrayBuffer();
+      const lfhView = new DataView(lfhBuf);
+      if (lfhView.getUint32(0, true) === 0x04034b50) {
+        const lfhNameLen = lfhView.getUint16(26, true);
+        const lfhExtraLen = lfhView.getUint16(28, true);
+        const dataStart = sigEntry.localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+        const dataEnd = Math.min(file.size, dataStart + sigEntry.compressedSize);
+        if (dataEnd > dataStart) {
+          const certBuf = await file.slice(dataStart, dataEnd).arrayBuffer();
+          const certText = new TextDecoder('latin1', { fatal: false }).decode(new Uint8Array(certBuf));
+          if (certText.includes('Android Debug')) {
+            return {
+              isValid: false,
+              errorMessage:
+                'Debug APK rejected: v1 signing certificate appears to be an Android Debug key. Sign with the production release keystore before uploading.',
+            };
+          }
+        }
+      }
+    }
   }
 
   // Check APK Signature Scheme v2/v3 signing block magic ("APK Sig Block 42") immediately before Central Directory
@@ -205,7 +265,7 @@ export async function validateApkFile(file: File): Promise<{
       entryCount,
     },
     binaryInspectionNote:
-      'Verified ZIP Central Directory, AndroidManifest.xml, bytecode/resources, and signing block in-browser. Signing certificate fingerprint and binary AXML package="com.aistudio.finvoyage.bktix" require Android build/apksigner verification.',
+      'Verified ZIP Central Directory, AndroidManifest.xml, bytecode/resources, signing block, and debug-filename/cert guards in-browser. Full apksigner certificate fingerprint, v2/v3 debug cert inspection, and binary AXML package="com.aistudio.finvoyage.bktix" require the Android build toolchain and production keystore.',
   };
 }
 

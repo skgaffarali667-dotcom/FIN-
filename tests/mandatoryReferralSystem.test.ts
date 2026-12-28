@@ -97,22 +97,48 @@ test('Edge Function create-root-user: strictly locks root user provisioning & sp
   assert.match(fnSrc, /password_hash:\s*_ph/);
 });
 
-test('Edge Function mobile-auth-bridge: enforces mandatory referral signup while preserving legacy APK login', () => {
+test('Edge Function mobile-auth-bridge: supports optional referral & email while preserving legacy APK login and security guards', () => {
   const bridgeSrc = readProjectFile('supabase/functions/mobile-auth-bridge/index.ts');
+  const bridgeExecutable = bridgeSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
 
-  // Mandatory referral validation & rejection paths
-  assert.match(bridgeSrc, /REFERRAL_REQUIRED/);
+  // Optional referral: must NEVER reject missing referral code or call resolve_reference
+  assert.doesNotMatch(bridgeExecutable, /REFERRAL_REQUIRED/);
+  assert.doesNotMatch(bridgeExecutable, /resolve_reference/);
+  assert.doesNotMatch(bridgeExecutable, /FV-VIP-ADMIN/);
+  assert.match(bridgeSrc, /if\s*\(\s*submittedReferral\.length\s*>\s*0\s*\)/);
+  assert.match(bridgeSrc, /rpc\('resolve_valid_referrer'/);
+  assert.match(bridgeSrc, /referred_by:\s*verifiedSponsor\s*\?\s*verifiedSponsor\.canonical_code\s*:\s*null/);
+  assert.match(bridgeSrc, /referred_by_user_id:\s*verifiedSponsor\s*\?\s*verifiedSponsor\.id\s*:\s*null/);
+  assert.match(bridgeSrc, /if\s*\(\s*verifiedSponsor\s*\)/);
+  assert.match(bridgeSrc, /from\('referrals'\)\.upsert/);
+
+  // Invalid / disabled / self-referral rejection paths
   assert.match(bridgeSrc, /INVALID_REFERRAL/);
+  assert.match(bridgeSrc, /REFERRAL_DISABLED/);
+  assert.match(bridgeSrc, /REFERRAL_RPC_MISSING/);
   assert.match(bridgeSrc, /SELF_REFERRAL_BLOCKED/);
+
+  // Optional email stored safely in Auth user_metadata (no invented fundora_users.email column)
+  assert.match(bridgeSrc, /userMetadata\.contact_email\s*=\s*optionalContactEmail/);
+  assert.match(bridgeSrc, /email_confirm:\s*true/);
+  assert.doesNotMatch(bridgeExecutable, /fundora_users.*email/i);
+
+  // Hardening: CORS allowlist, password cap, rate limiting, admin UID protection, full rollback
+  assert.doesNotMatch(bridgeSrc, /Access-Control-Allow-Origin['":\s]+\*/);
+  assert.match(bridgeSrc, /ALLOWED_ORIGINS/);
+  assert.match(bridgeSrc, /MAX_PASSWORD_LENGTH\s*=\s*128/);
   assert.match(bridgeSrc, /isRateLimited/);
   assert.match(bridgeSrc, /429/);
+  assert.match(bridgeSrc, /isProtectedAdminAuthUser/);
+  assert.match(bridgeSrc, /DUPLICATE_MOBILE/);
+  assert.match(bridgeSrc, /rollbackNewSignupIfNeeded/);
+  assert.match(bridgeSrc, /auth\.admin\.deleteUser\(signupCreatedAuthUserId\)/);
   assert.match(bridgeSrc, /is_root_user:\s*false/);
   assert.match(bridgeSrc, /is_legacy_user:\s*false/);
-  assert.match(bridgeSrc, /referred_by_user_id:\s*sponsorCheck\.sponsor\.id/);
-  assert.match(bridgeSrc, /from\('referrals'\)\.upsert/);
-  assert.match(bridgeSrc, /rollbackNewSignupIfNeeded/);
 
-  // Preserves login mode & password verification compatibility
+  // Preserves login mode & password-first verification compatibility
   assert.match(bridgeSrc, /verifyStoredPassword/);
   assert.match(bridgeSrc, /bcrypt\.compare/);
   assert.match(bridgeSrc, /signInWithPassword/);

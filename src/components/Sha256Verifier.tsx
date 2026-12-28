@@ -27,9 +27,12 @@ export const Sha256Verifier: React.FC<Sha256VerifierProps> = ({ latestRelease, a
       const hash = await calculateSha256(file);
       setCalculatedHash(hash);
 
-      // Check if hash matches any published release
+      // Check if hash matches any published release for the official package
       const matched = allReleases.find(
-        r => r.is_published && r.sha256_checksum.toLowerCase() === hash.toLowerCase()
+        r =>
+          r.is_published &&
+          r.package_name === 'com.aistudio.finvoyage.bktix' &&
+          r.sha256_checksum.toLowerCase() === hash.toLowerCase()
       );
 
       setMatchResult({

@@ -57,6 +57,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <a href="#overview" className="hover:text-blue-600 transition-colors whitespace-nowrap shrink-0">
               Overview
             </a>
+            <a href="#live-market" className="hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 font-semibold text-slate-800">
+              Live Market
+            </a>
             <a href="#whats-new" className="hover:text-blue-600 transition-colors whitespace-nowrap shrink-0">
               What's New
             </a>

@@ -53,6 +53,7 @@ import {
   extractMissingColumnFromPgError,
   isMissingColumnPgError,
   normalizeCampaignDate,
+  validateAndBuildMemberAuthPayload,
   normalizeSupportTicketReplyHistory,
   normalizeUserIdKey,
   validateAppSettingsInput,
@@ -4554,6 +4555,173 @@ export async function sendAppNotification(
   return data as AppNotification;
 }
 
+export interface NotificationDeliveryLog {
+  id: string;
+  notification_id: string;
+  user_id: string;
+  device_token_id?: string | null;
+  status: 'sent' | 'failed' | string;
+  fcm_message_id?: string | null;
+  error_message?: string | null;
+  sent_at?: string | null;
+}
+
+export async function fetchFcmTokenStats(): Promise<{
+  activeCount: number;
+  tableMissing: boolean;
+  error: string | null;
+}> {
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { activeCount: 0, tableMissing: false, error: 'Supabase client is not connected.' };
+  }
+  try {
+    const { count, error } = await supabase
+      .from('user_device_tokens')
+      .select('id', { count: 'exact', head: true })
+      .eq('is_active', true);
+
+    if (error) {
+      const code = String(error.code || '').toUpperCase();
+      const msg = String(error.message || '');
+      const isMissing =
+        code === 'PGRST205' || code === '42P01' || msg.toLowerCase().includes('schema cache') || msg.toLowerCase().includes('does not exist');
+      return {
+        activeCount: 0,
+        tableMissing: isMissing,
+        error: isMissing ? 'public.user_device_tokens table missing' : msg,
+      };
+    }
+
+    return {
+      activeCount: typeof count === 'number' ? count : 0,
+      tableMissing: false,
+      error: null,
+    };
+  } catch (err: unknown) {
+    return {
+      activeCount: 0,
+      tableMissing: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function fetchNotificationDeliveries(notificationId: string): Promise<{
+  deliveries: NotificationDeliveryLog[];
+  tableMissing: boolean;
+  error: string | null;
+}> {
+  const supabase = getSupabase();
+  if (!supabase) {
+    return { deliveries: [], tableMissing: false, error: 'Supabase client is not connected.' };
+  }
+  const cleanId = String(notificationId || '').trim();
+  if (!cleanId) {
+    return { deliveries: [], tableMissing: false, error: 'Notification ID is required.' };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('notification_deliveries')
+      .select('id, notification_id, user_id, device_token_id, status, fcm_message_id, error_message, sent_at')
+      .eq('notification_id', cleanId)
+      .order('sent_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      const code = String(error.code || '').toUpperCase();
+      const msg = String(error.message || '');
+      const isMissing =
+        code === 'PGRST205' || code === '42P01' || msg.toLowerCase().includes('schema cache') || msg.toLowerCase().includes('does not exist');
+      return {
+        deliveries: [],
+        tableMissing: isMissing,
+        error: isMissing
+          ? 'public.notification_deliveries table is missing. Deploy Migration 03 in Supabase.'
+          : msg,
+      };
+    }
+
+    return {
+      deliveries: Array.isArray(data) ? (data as NotificationDeliveryLog[]) : [],
+      tableMissing: false,
+      error: null,
+    };
+  } catch (err: unknown) {
+    return {
+      deliveries: [],
+      tableMissing: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function retryNotificationDelivery(notificationId: string): Promise<{
+  ok: boolean;
+  delivery_status: string;
+  sent_count: number;
+  failed_count: number;
+  skipped_duplicates: number;
+  message: string;
+}> {
+  requireAdminPermission('notifications');
+  assertOnline('Retrying push notification delivery');
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client is not connected.');
+
+  const cleanId = String(notificationId || '').trim();
+  if (!cleanId) throw new Error('Notification ID is required.');
+
+  const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-fcm-broadcast', {
+    body: { notification_id: cleanId, retry_failed_only: true },
+  });
+
+  let fnErrMsg = '';
+  if (fnErr) {
+    try {
+      const errCtx = (fnErr as any)?.context;
+      if (errCtx && typeof errCtx.json === 'function') {
+        const parsed = await errCtx.json();
+        fnErrMsg = parsed?.error || '';
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+  }
+
+  const sentCount = Number(fnData?.sent_count ?? 0);
+  const failedCount = Number(fnData?.failed_count ?? 0);
+  const skippedDuplicates = Number(fnData?.skipped_duplicates ?? 0);
+  const deliveryStatus = String(fnData?.delivery_status || (fnErr ? 'failed' : 'queued'));
+
+  const message = fnErr
+    ? fnErrMsg || fnErr.message || 'Retry failed: send-fcm-broadcast is unreachable or not deployed.'
+    : deliveryStatus === 'already_sent'
+    ? `Already delivered to all matched devices (${skippedDuplicates} duplicate(s) skipped).`
+    : deliveryStatus === 'sent'
+    ? `Retry succeeded: ${sentCount} device(s) sent${skippedDuplicates > 0 ? `, ${skippedDuplicates} already-sent skipped` : ''}.`
+    : deliveryStatus === 'partial'
+    ? `Retry partial: ${sentCount} sent, ${failedCount} failed${skippedDuplicates > 0 ? `, ${skippedDuplicates} skipped` : ''}.`
+    : String(fnData?.error || fnData?.note || `Retry status: ${deliveryStatus}.`);
+
+  await logAdminActivity({
+    action: 'retry_notification_delivery',
+    module: 'notifications',
+    targetId: cleanId,
+    details: message,
+  });
+
+  return {
+    ok: !fnErr && Boolean(fnData?.ok),
+    delivery_status: deliveryStatus,
+    sent_count: sentCount,
+    failed_count: failedCount,
+    skipped_duplicates: skippedDuplicates,
+    message,
+  };
+}
+
 const DEFAULT_APP_SETTINGS: AppSettings = {
   ...DEFAULT_CLEAN_APP_SETTINGS,
 };
@@ -5530,11 +5698,14 @@ function createIsolatedMemberSupabaseClient(accessToken?: string): SupabaseClien
   });
 }
 
+export { validateAndBuildMemberAuthPayload };
+
 export async function authenticateMemberPortal(params: {
   mode: 'login' | 'signup';
   mobile: string;
   password: string;
   fullName?: string;
+  email?: string;
   referralCode?: string;
 }): Promise<{
   session: MemberPortalSessionBundle;
@@ -5542,36 +5713,11 @@ export async function authenticateMemberPortal(params: {
 }> {
   assertOnline(params.mode === 'signup' ? 'Member registration' : 'Member login');
 
-  const digits = params.mobile.replace(/\D/g, '');
-  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
-  if (!/^\d{10}$/.test(last10)) {
-    throw new Error('Please enter a valid 10-digit mobile number.');
-  }
-  if (!params.password || params.password.length < 6) {
-    throw new Error('Password must be at least 6 characters.');
-  }
-  if (params.mode === 'signup') {
-    if (!params.fullName || params.fullName.trim().length < 2) {
-      throw new Error('Full name (at least 2 characters) is required.');
-    }
-    if (!params.referralCode || !params.referralCode.trim()) {
-      throw new Error('Valid Sponsor Referral Number is mandatory for registration.');
-    }
-  }
+  const requestBody = validateAndBuildMemberAuthPayload(params);
 
   const memberClient = createIsolatedMemberSupabaseClient();
   const { data, error } = await memberClient.functions.invoke('mobile-auth-bridge', {
-    body: {
-      mode: params.mode,
-      mobile: last10,
-      password: params.password,
-      ...(params.mode === 'signup'
-        ? {
-            full_name: params.fullName!.trim(),
-            referral_code: params.referralCode!.trim().toUpperCase(),
-          }
-        : {}),
-    },
+    body: requestBody,
   });
 
   if (error || !data?.session?.access_token) {

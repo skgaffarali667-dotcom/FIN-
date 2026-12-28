@@ -2,7 +2,7 @@
  * Official Hardened Supabase Migration & Security Policies for FINVOYAGE
  *
  * REVIEW ONLY — Do NOT auto-execute against production without Admin review.
- * Target Domain: fin-two-lac.vercel.app
+ * Target Domain: https://finvoyage.xyz
  * Super Admin Access: Configured via public.admin_users and trusted auth.app_metadata
  * User Android APK Package: com.aistudio.finvoyage.bktix
  *
@@ -651,7 +651,7 @@ CREATE TABLE IF NOT EXISTS public.app_releases (
   release_notes text NOT NULL DEFAULT '',
   apk_file_name text NOT NULL CHECK (apk_file_name ILIKE '%.apk'),
   apk_file_path text NOT NULL UNIQUE,
-  apk_download_url text NOT NULL,
+  apk_download_url text NOT NULL CHECK (apk_download_url ~ '^https://'),
   file_size_bytes bigint NOT NULL CHECK (file_size_bytes > 0 AND file_size_bytes <= 314572800),
   sha256_checksum text NOT NULL CHECK (sha256_checksum ~ '^[a-fA-F0-9]{64}$'),
   min_android_version text NOT NULL DEFAULT 'Android 8.0 (API 26)',
@@ -720,7 +720,7 @@ BEGIN
   IF NEW.is_latest = true THEN
     UPDATE public.app_releases
     SET is_latest = false, updated_at = now()
-    WHERE id <> NEW.id AND is_latest = true;
+    WHERE id IS DISTINCT FROM NEW.id AND is_latest = true;
   END IF;
 
   NEW.updated_at := now();
@@ -761,7 +761,7 @@ CREATE POLICY "Public read published releases"
   ON public.app_releases
   FOR SELECT
   TO anon
-  USING (is_published = true);
+  USING (is_published = true AND package_name = 'com.aistudio.finvoyage.bktix');
 
 CREATE POLICY "Super admin insert releases"
   ON public.app_releases
@@ -790,7 +790,8 @@ CREATE POLICY "Super admin delete releases"
 -- --------------------------------------------------------------------
 -- ANDROID IN-APP UPDATE API & DOWNLOAD TELEMETRY
 -- --------------------------------------------------------------------
-CREATE OR REPLACE VIEW public.latest_apk_release AS
+CREATE OR REPLACE VIEW public.latest_apk_release
+WITH (security_invoker = true) AS
 SELECT
   id,
   version_name,
@@ -859,12 +860,29 @@ CREATE INDEX IF NOT EXISTS idx_release_download_events_release ON public.release
 
 ALTER TABLE public.release_download_events ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "Admins read release download events" ON public.release_download_events;
-CREATE POLICY "Admins read release download events"
-  ON public.release_download_events
-  FOR SELECT
-  TO authenticated
-  USING (public.is_super_admin() OR public.has_admin_permission('reports'));
+DO $$
+BEGIN
+  DROP POLICY IF EXISTS "Admins read release download events" ON public.release_download_events;
+
+  IF to_regprocedure('public.has_admin_permission(text)') IS NOT NULL THEN
+    EXECUTE $pol$
+      CREATE POLICY "Admins read release download events"
+        ON public.release_download_events
+        FOR SELECT
+        TO authenticated
+        USING (public.is_super_admin() OR public.has_admin_permission('reports'))
+    $pol$;
+  ELSE
+    EXECUTE $pol$
+      CREATE POLICY "Admins read release download events"
+        ON public.release_download_events
+        FOR SELECT
+        TO authenticated
+        USING (public.is_super_admin())
+    $pol$;
+  END IF;
+END
+$$;
 
 CREATE OR REPLACE FUNCTION public.increment_release_downloads(release_id uuid)
 RETURNS void
@@ -1022,7 +1040,7 @@ export function buildApkMigrationProposalSql(
   return `-- ====================================================================
 -- FINVOYAGE APK RELEASE SYSTEM — NON-DESTRUCTIVE SQL MIGRATION PROPOSAL
 -- ====================================================================
--- Target Website : fin-two-lac.vercel.app (Central Admin Panel)
+-- Target Website : https://finvoyage.xyz (Central Admin Panel)
 -- Android App    : com.aistudio.finvoyage.bktix
 -- Review Status  : MANUAL EXECUTION ONLY (Never auto-executed by website)
 -- Safety Rule    : ZERO DROPS / ZERO RESETS on existing tables, users,

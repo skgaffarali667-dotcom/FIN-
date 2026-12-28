@@ -79,7 +79,7 @@ data class AppUpdateInfo(
 object FinvoyageUpdateChecker {
     private const val TAG = "FinvoyageUpdater"
 
-    // Connected to the SAME Supabase project as fin-two-lac.vercel.app
+    // Connected to the SAME Supabase project as https://finvoyage.xyz
     private const val SUPABASE_URL = "${supabaseUrl}"
     private const val SUPABASE_ANON_KEY = "${anonKey}"
 
@@ -199,7 +199,7 @@ import java.security.MessageDigest
 object ApkInstallManager {
     private const val SUPABASE_URL = "${supabaseUrl}"
     private const val SUPABASE_ANON_KEY = "${anonKey}"
-    const val OFFICIAL_DOWNLOAD_PAGE_URL = "https://fin-two-lac.vercel.app/"
+    const val OFFICIAL_DOWNLOAD_PAGE_URL = "https://finvoyage.xyz/"
 
     fun openOfficialUpdatePage(activity: Activity) {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(OFFICIAL_DOWNLOAD_PAGE_URL))

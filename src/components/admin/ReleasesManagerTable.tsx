@@ -32,7 +32,7 @@ export const ReleasesManagerTable: React.FC<ReleasesManagerTableProps> = ({
   releases,
   onRefresh,
   onSelectUploadTab,
-  isSuperAdmin = true,
+  isSuperAdmin = false,
 }) => {
   const [filter, setFilter] = useState<'all' | 'published' | 'drafts'>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -48,6 +48,7 @@ export const ReleasesManagerTable: React.FC<ReleasesManagerTableProps> = ({
   const [editReleaseNotes, setEditReleaseNotes] = useState('');
   const [editMinAndroid, setEditMinAndroid] = useState('');
   const [editArchitecture, setEditArchitecture] = useState('');
+  const [editIsPublished, setEditIsPublished] = useState(false);
   const [editIsMandatory, setEditIsMandatory] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
@@ -160,12 +161,21 @@ export const ReleasesManagerTable: React.FC<ReleasesManagerTableProps> = ({
     setEditReleaseNotes(release.release_notes);
     setEditMinAndroid(release.min_android_version);
     setEditArchitecture(release.architecture);
+    setEditIsPublished(Boolean(release.is_published));
     setEditIsMandatory(Boolean(release.is_mandatory));
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingRelease || !isSuperAdmin) return;
+
+    if (!editVersionName.trim() || !editReleaseTitle.trim() || !editReleaseNotes.trim()) {
+      setFeedback({
+        type: 'error',
+        message: 'Version Name, Release Title, and Release Notes cannot be empty.',
+      });
+      return;
+    }
 
     setIsSavingEdit(true);
     setFeedback(null);
@@ -176,6 +186,8 @@ export const ReleasesManagerTable: React.FC<ReleasesManagerTableProps> = ({
         release_notes: editReleaseNotes.trim(),
         min_android_version: editMinAndroid.trim(),
         architecture: editArchitecture.trim(),
+        is_published: editIsPublished,
+        ...(!editIsPublished ? { is_latest: false } : {}),
         is_mandatory: editIsMandatory,
       });
       setFeedback({
@@ -496,14 +508,16 @@ export const ReleasesManagerTable: React.FC<ReleasesManagerTableProps> = ({
                             )}
                           </button>
 
-                          <a
-                            href={androidUrl}
-                            download={release.apk_file_name}
-                            className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:text-blue-600 hover:bg-slate-50 transition-colors cursor-pointer"
-                            title="Test Android APK Download"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </a>
+                          {/^https:\/\//i.test(androidUrl) && (
+                            <a
+                              href={androidUrl}
+                              download={release.apk_file_name}
+                              className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:text-blue-600 hover:bg-slate-50 transition-colors cursor-pointer"
+                              title="Test Android APK Download"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </a>
+                          )}
 
                           {isSuperAdmin && (
                             <button
@@ -632,15 +646,27 @@ export const ReleasesManagerTable: React.FC<ReleasesManagerTableProps> = ({
                 />
               </div>
 
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={editIsMandatory}
-                  onChange={e => setEditIsMandatory(e.target.checked)}
-                  className="w-4 h-4 text-rose-600 rounded"
-                />
-                <span className="font-bold text-slate-800">Force Update (Yes / No)</span>
-              </label>
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editIsPublished}
+                    onChange={e => setEditIsPublished(e.target.checked)}
+                    className="w-4 h-4 text-emerald-600 rounded"
+                  />
+                  <span className="font-bold text-slate-800">Published / Active Release</span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editIsMandatory}
+                    onChange={e => setEditIsMandatory(e.target.checked)}
+                    className="w-4 h-4 text-rose-600 rounded"
+                  />
+                  <span className="font-bold text-slate-800">Force Update (Yes / No)</span>
+                </label>
+              </div>
 
               <div className="pt-2 flex justify-end gap-2">
                 <button

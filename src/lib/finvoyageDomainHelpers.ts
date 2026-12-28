@@ -23,8 +23,8 @@ export const DEFAULT_CLEAN_APP_SETTINGS: AppSettings = {
   is_maintenance_mode: false,
 };
 
-export const OFFICIAL_WEBSITE_URL = 'https://fin-two-lac.vercel.app/';
-export const OFFICIAL_WEBSITE_HOST = 'fin-two-lac.vercel.app';
+export const OFFICIAL_WEBSITE_URL = 'https://finvoyage.xyz/';
+export const OFFICIAL_WEBSITE_HOST = 'finvoyage.xyz';
 export const WHATSAPP_SUPPORT_NUMBER = '+91 7439784235';
 export const WHATSAPP_SUPPORT_MESSAGE = 'Hello FINVOYAGE Support, I need help with my account.';
 export const WHATSAPP_SUPPORT_URL =
@@ -1059,3 +1059,68 @@ export function enrichTransactionsWithUsers(
   });
 }
 
+const MEMBER_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function validateAndBuildMemberAuthPayload(params: {
+  mode: 'login' | 'signup';
+  mobile: string;
+  password: string;
+  fullName?: string;
+  email?: string;
+  referralCode?: string;
+}): {
+  mode: 'login' | 'signup';
+  mobile: string;
+  password: string;
+  full_name?: string;
+  email?: string;
+  referral_code?: string;
+} {
+  const digits = params.mobile.replace(/\D/g, '');
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  if (!/^\d{10}$/.test(last10)) {
+    throw new Error('Please enter a valid 10-digit mobile number.');
+  }
+  if (!params.password || params.password.length < 6) {
+    throw new Error('Password must be at least 6 characters.');
+  }
+  if (params.password.length > 128) {
+    throw new Error('Password must not exceed 128 characters.');
+  }
+
+  const payload: {
+    mode: 'login' | 'signup';
+    mobile: string;
+    password: string;
+    full_name?: string;
+    email?: string;
+    referral_code?: string;
+  } = {
+    mode: params.mode,
+    mobile: last10,
+    password: params.password,
+  };
+
+  if (params.mode === 'signup') {
+    const cleanName = (params.fullName || '').trim();
+    if (cleanName.length < 2) {
+      throw new Error('Full name (at least 2 characters) is required.');
+    }
+    payload.full_name = cleanName;
+
+    const cleanEmail = (params.email || '').trim().toLowerCase();
+    if (cleanEmail) {
+      if (cleanEmail.length > 254 || !MEMBER_EMAIL_REGEX.test(cleanEmail)) {
+        throw new Error('Please enter a valid email address or leave it blank.');
+      }
+      payload.email = cleanEmail;
+    }
+
+    const cleanReferral = (params.referralCode || '').trim().toUpperCase();
+    if (cleanReferral) {
+      payload.referral_code = cleanReferral;
+    }
+  }
+
+  return payload;
+}

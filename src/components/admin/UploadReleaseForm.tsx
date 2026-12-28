@@ -26,7 +26,7 @@ interface UploadReleaseFormProps {
 export const UploadReleaseForm: React.FC<UploadReleaseFormProps> = ({
   existingReleases,
   onReleaseCreated,
-  isSuperAdmin = true,
+  isSuperAdmin = false,
 }) => {
   const [file, setFile] = useState<File | null>(null);
   const [fileValidation, setFileValidation] = useState<{
@@ -34,6 +34,7 @@ export const UploadReleaseForm: React.FC<UploadReleaseFormProps> = ({
     sha256?: string;
     sizeBytes?: number;
     errorMessage?: string;
+    binaryInspectionNote?: string;
   } | null>(null);
 
   // Form fields required for FINVOYAGE APK Portal
@@ -113,8 +114,14 @@ export const UploadReleaseForm: React.FC<UploadReleaseFormProps> = ({
       return;
     }
 
-    if (!file || !fileValidation?.isValid || !fileValidation.sha256) {
-      setErrorMessage('Please select a valid Android APK (.apk) binary file.');
+    if (
+      !file ||
+      !fileValidation?.isValid ||
+      !fileValidation.sha256 ||
+      !/^[a-f0-9]{64}$/i.test(fileValidation.sha256) ||
+      fileValidation.sizeBytes !== file.size
+    ) {
+      setErrorMessage('Please select a valid Android APK (.apk) binary file with verified SHA-256 checksum.');
       return;
     }
 
@@ -138,10 +145,10 @@ export const UploadReleaseForm: React.FC<UploadReleaseFormProps> = ({
       return;
     }
 
-    // Enforce monotonic upgrade safety
-    const safetyCheck = validateVersionSafety(versionCode, existingReleases);
+    // Enforce monotonic upgrade safety and unique version name
+    const safetyCheck = validateVersionSafety(versionCode, existingReleases, versionName);
     if (!safetyCheck.valid) {
-      setErrorMessage(safetyCheck.reason || 'Version code failed safety validation.');
+      setErrorMessage(safetyCheck.reason || 'Version code or name failed safety validation.');
       return;
     }
 
@@ -246,7 +253,7 @@ export const UploadReleaseForm: React.FC<UploadReleaseFormProps> = ({
           <p className="mt-0.5 text-blue-800">
             Current highest active version code is{' '}
             <strong className="font-mono text-blue-950">{highestPublishedCode}</strong>. New version code must be at least{' '}
-            <strong className="font-mono text-blue-950">{highestPublishedCode + 1}</strong>. Binary presence in Supabase Storage is verified before publishing.
+            <strong className="font-mono text-blue-950">{highestPublishedCode + 1}</strong> with a unique version name. Upload only production-signed APKs (never debug builds) signed with the existing <code className="font-mono">com.aistudio.finvoyage.bktix</code> release keystore. Binary presence in Supabase Storage is verified before publishing.
           </p>
         </div>
       </div>
@@ -322,6 +329,11 @@ export const UploadReleaseForm: React.FC<UploadReleaseFormProps> = ({
                 <span className="font-semibold">SHA-256:</span>
                 <span className="font-mono truncate select-all">{fileValidation.sha256}</span>
               </div>
+              {fileValidation.binaryInspectionNote && (
+                <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
+                  {fileValidation.binaryInspectionNote}
+                </p>
+              )}
             </div>
           )}
         </div>

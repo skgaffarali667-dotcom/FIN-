@@ -12,23 +12,71 @@ const DEFAULT_ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:3000',
 ]);
 
-function buildCorsHeaders(req: Request): Record<string, string> {
-  const origin = (req.headers.get('Origin') || '').trim();
+function isOriginAllowed(origin: string): boolean {
+  if (!origin) return true;
   const extraOrigins = (Deno.env.get('ADMIN_ALLOWED_ORIGINS') || '')
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
-  const isTrusted =
+  return (
     DEFAULT_ALLOWED_ORIGINS.has(origin) ||
     extraOrigins.includes(origin) ||
-    /^https:\/\/[a-z0-9-]+\.scf\.usercontent\.goog$/i.test(origin);
+    /^https:\/\/[a-z0-9-]+\.scf\.usercontent\.goog$/i.test(origin)
+  );
+}
 
+function buildCorsHeaders(req: Request): Record<string, string> {
+  const origin = (req.headers.get('Origin') || '').trim();
+  const isTrusted = Boolean(origin) && isOriginAllowed(origin);
   return {
     'Access-Control-Allow-Origin': isTrusted ? origin : 'https://fin-two-lac.vercel.app',
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Vary': 'Origin',
   };
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isInvalidFcmTokenError(status: number, resText: string): boolean {
+  let errorStatus = '';
+  let errorMessage = '';
+  const errorCodes: string[] = [];
+  try {
+    const parsed = JSON.parse(resText);
+    const err = parsed?.error || {};
+    errorStatus = String(err.status || '').toUpperCase();
+    errorMessage = String(err.message || '').toLowerCase();
+    if (Array.isArray(err.details)) {
+      for (const detail of err.details) {
+        if (detail?.errorCode) {
+          errorCodes.push(String(detail.errorCode).toUpperCase());
+        }
+      }
+    }
+  } catch {
+    // Fall back to raw text inspection
+  }
+
+  if (
+    errorCodes.includes('UNREGISTERED') ||
+    errorCodes.includes('SENDER_ID_MISMATCH') ||
+    errorCodes.includes('NOT_FOUND') ||
+    resText.includes('UNREGISTERED') ||
+    resText.includes('NOT_FOUND') ||
+    resText.includes('SENDER_ID_MISMATCH')
+  ) {
+    return true;
+  }
+
+  if (
+    (errorStatus === 'INVALID_ARGUMENT' || errorCodes.includes('INVALID_ARGUMENT') || status === 400) &&
+    (errorMessage.includes('registration token') || errorMessage.includes('not a valid fcm'))
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
@@ -127,6 +175,11 @@ Deno.serve(async (req: Request) => {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
 
+  const reqOrigin = (req.headers.get('Origin') || '').trim();
+  if (reqOrigin && !isOriginAllowed(reqOrigin)) {
+    return jsonResponse({ error: 'Forbidden: Origin is not allowed.' }, 403);
+  }
+
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -214,7 +267,7 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  let body: { notification_id?: string; title?: string; message?: string };
+  let body: { notification_id?: string; title?: string; message?: string; retry_failed_only?: boolean };
   try {
     body = await req.json();
   } catch {
@@ -222,8 +275,12 @@ Deno.serve(async (req: Request) => {
   }
 
   const notificationId = String(body.notification_id || '').trim();
+  const retryFailedOnly = Boolean(body.retry_failed_only);
   if (!notificationId) {
     return jsonResponse({ error: 'notification_id is required.' }, 400);
+  }
+  if (!UUID_REGEX.test(notificationId)) {
+    return jsonResponse({ error: 'notification_id must be a valid UUID.' }, 400);
   }
 
   // Fail honestly if Firebase Cloud Messaging credentials are not configured in Edge Secrets
@@ -320,26 +377,37 @@ Deno.serve(async (req: Request) => {
       }
 
       const matchedUsers: { auth_user_id?: string | null }[] = [];
+      let authColMissing = false;
       if (numericIds.length > 0) {
         const { data: byNumericId, error: fuNumErr } = await serviceClient
           .from('fundora_users')
           .select('id, auth_user_id')
           .in('id', numericIds);
-        if (!fuNumErr && Array.isArray(byNumericId)) {
+        if (fuNumErr) {
+          if (String(fuNumErr.message || '').toLowerCase().includes('auth_user_id')) {
+            authColMissing = true;
+          }
+        } else if (Array.isArray(byNumericId)) {
           matchedUsers.push(...byNumericId);
         }
       }
-      if (uuidIds.length > 0) {
+      if (!authColMissing && uuidIds.length > 0) {
         const { data: byAuthUuid, error: fuUuidErr } = await serviceClient
           .from('fundora_users')
           .select('id, auth_user_id')
           .in('auth_user_id', uuidIds);
-        if (!fuUuidErr && Array.isArray(byAuthUuid)) {
+        if (fuUuidErr) {
+          if (String(fuUuidErr.message || '').toLowerCase().includes('auth_user_id')) {
+            authColMissing = true;
+          }
+        } else if (Array.isArray(byAuthUuid)) {
           matchedUsers.push(...byAuthUuid);
         }
       }
 
-      if (matchedUsers.length > 0) {
+      if (authColMissing) {
+        unlinkedNote = ' fundora_users.auth_user_id column is not yet present on the live schema.';
+      } else if (matchedUsers.length > 0) {
         const unlinkedCount = matchedUsers.filter(u => !u.auth_user_id).length;
         if (unlinkedCount > 0) {
           unlinkedNote = ` ${unlinkedCount} selected user(s) have no linked auth_user_id (legacy unlinked accounts).`;
@@ -367,6 +435,39 @@ Deno.serve(async (req: Request) => {
     });
   }
 
+  // Idempotency guard: prevent duplicate FCM deliveries to devices already marked 'sent'
+  const alreadySentTokenIds = new Set<string>();
+  const { data: existingSentRows, error: existingSentErr } = await serviceClient
+    .from('notification_deliveries')
+    .select('device_token_id')
+    .eq('notification_id', notificationId)
+    .eq('status', 'sent');
+
+  if (!existingSentErr && Array.isArray(existingSentRows)) {
+    for (const row of existingSentRows) {
+      if (row?.device_token_id) {
+        alreadySentTokenIds.add(String(row.device_token_id));
+      }
+    }
+  }
+
+  const pendingTokens = tokens.filter(t => !alreadySentTokenIds.has(String(t.token_id)));
+  const skippedDuplicates = tokens.length - pendingTokens.length;
+
+  if (pendingTokens.length === 0) {
+    return jsonResponse({
+      ok: true,
+      delivery_status: 'already_sent',
+      sent_count: 0,
+      failed_count: 0,
+      skipped_duplicates: skippedDuplicates,
+      total_already_sent: alreadySentTokenIds.size,
+      note: retryFailedOnly
+        ? 'No failed or unsent devices remain for this notification.'
+        : 'All matched active devices have already received this notification; skipped duplicate send.',
+    });
+  }
+
   const accessToken = await getGoogleAccessToken(serviceAccount);
   const fcmUrl = `https://fcm.googleapis.com/v1/projects/${serviceAccount.project_id}/messages:send`;
 
@@ -390,7 +491,7 @@ Deno.serve(async (req: Request) => {
     }
   };
 
-  for (const t of tokens) {
+  for (const t of pendingTokens) {
     try {
       const notifType = String(notif.notification_type || 'general');
       const resolvedTitle = notif.title || body.title || 'FINVOYAGE';
@@ -441,7 +542,7 @@ Deno.serve(async (req: Request) => {
         });
       } else {
         failedCount++;
-        if (resText.includes('UNREGISTERED') || resText.includes('NOT_FOUND')) {
+        if (isInvalidFcmTokenError(fcmRes.status, resText)) {
           invalidTokenIds.push(t.token_id);
         }
         deliveryRows.push({
@@ -476,10 +577,11 @@ Deno.serve(async (req: Request) => {
       .in('id', invalidTokenIds);
   }
 
+  const totalSentCount = alreadySentTokenIds.size + sentCount;
   const finalStatus =
-    sentCount > 0 && failedCount === 0
+    totalSentCount > 0 && failedCount === 0
       ? 'sent'
-      : sentCount > 0 && failedCount > 0
+      : totalSentCount > 0 && failedCount > 0
       ? 'partial'
       : 'failed';
 
@@ -487,16 +589,22 @@ Deno.serve(async (req: Request) => {
     .from('notifications')
     .update({
       delivery_status: finalStatus,
-      delivery_count: sentCount,
+      delivery_count: totalSentCount,
       failed_count: failedCount,
-      failed_reason: failedCount > 0 ? `${failedCount} device(s) failed delivery.` : null,
+      failed_reason:
+        failedCount > 0
+          ? `${failedCount} device(s) failed delivery.${invalidTokenIds.length > 0 ? ` Deactivated ${invalidTokenIds.length} invalid token(s).` : ''}`
+          : null,
     })
     .eq('id', notificationId);
 
   return jsonResponse({
-    ok: sentCount > 0,
+    ok: totalSentCount > 0,
     delivery_status: finalStatus,
     sent_count: sentCount,
+    total_sent_count: totalSentCount,
     failed_count: failedCount,
+    skipped_duplicates: skippedDuplicates,
+    deactivated_invalid_tokens: invalidTokenIds.length,
   });
 });

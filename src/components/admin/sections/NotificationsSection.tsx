@@ -14,11 +14,18 @@ import {
   ShieldAlert,
   Info,
   X,
+  ChevronDown,
+  ChevronUp,
+  Copy,
 } from 'lucide-react';
 import { AppNotification, SeatBooking, UserProfile, Winner } from '../../../types/finvoyage';
 import {
+  fetchFcmTokenStats,
+  fetchNotificationDeliveries,
   fetchNotifications,
   inspectPostgrestOpenApiFull,
+  NotificationDeliveryLog,
+  retryNotificationDelivery,
   sendAppNotification,
 } from '../../../lib/finvoyageService';
 
@@ -68,6 +75,18 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
   const [sendError, setSendError] = useState<string | null>(null);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
+  const [fcmTokenStats, setFcmTokenStats] = useState<{
+    activeCount: number;
+    tableMissing: boolean;
+    error: string | null;
+    loaded: boolean;
+  }>({ activeCount: 0, tableMissing: false, error: null, loaded: false });
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [expandedNotifId, setExpandedNotifId] = useState<string | null>(null);
+  const [deliveryLogsById, setDeliveryLogsById] = useState<
+    Record<string, { loading: boolean; logs: NotificationDeliveryLog[]; error: string | null }>
+  >({});
+
   useEffect(() => {
     loadData();
     inspectPostgrestOpenApiFull().then(fullSchema => {
@@ -101,9 +120,13 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
 
   const loadData = async () => {
     setIsLoading(true);
-    const res = await fetchNotifications();
+    const [res, tokenStats] = await Promise.all([
+      fetchNotifications(),
+      fetchFcmTokenStats(),
+    ]);
     setNotifications(res.notifications);
     setLoadError(res.error);
+    setFcmTokenStats({ ...tokenStats, loaded: true });
     setIsLoading(false);
   };
 
@@ -256,6 +279,48 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
     setSendResultBanner(null);
   };
 
+  const handleRetryFailed = async (notifId: string) => {
+    setRetryingId(notifId);
+    setSendError(null);
+    setSendResultBanner(null);
+    try {
+      const res = await retryNotificationDelivery(notifId);
+      setSendResultBanner({
+        status: res.ok ? 'sent' : res.delivery_status === 'partial' ? 'partial' : 'failed',
+        message: res.message,
+      });
+      await loadData();
+      if (expandedNotifId === notifId) {
+        const logRes = await fetchNotificationDeliveries(notifId);
+        setDeliveryLogsById(prev => ({
+          ...prev,
+          [notifId]: { loading: false, logs: logRes.deliveries, error: logRes.error },
+        }));
+      }
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const handleToggleDeliveryLogs = async (notifId: string) => {
+    if (expandedNotifId === notifId) {
+      setExpandedNotifId(null);
+      return;
+    }
+    setExpandedNotifId(notifId);
+    setDeliveryLogsById(prev => ({
+      ...prev,
+      [notifId]: { loading: true, logs: prev[notifId]?.logs || [], error: null },
+    }));
+    const res = await fetchNotificationDeliveries(notifId);
+    setDeliveryLogsById(prev => ({
+      ...prev,
+      [notifId]: { loading: false, logs: res.deliveries, error: res.error },
+    }));
+  };
+
   const getDeliveryBadge = (notif: AppNotification) => {
     const st = notif.delivery_status || 'queued';
     if (st === 'sent') {
@@ -308,14 +373,35 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={loadData}
-          disabled={isLoading}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer self-start sm:self-auto"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-          <span>Refresh History</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {fcmTokenStats.loaded && (
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-[11px] font-bold rounded-xl border ${
+                fcmTokenStats.tableMissing || fcmTokenStats.error
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : fcmTokenStats.activeCount > 0
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-slate-50 border-slate-200 text-slate-700'
+              }`}
+              title={fcmTokenStats.error || 'Active registered Android FCM device tokens'}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              {fcmTokenStats.tableMissing
+                ? 'FCM table missing'
+                : fcmTokenStats.error
+                ? 'FCM tokens unavailable'
+                : `${fcmTokenStats.activeCount} active FCM device(s)`}
+            </span>
+          )}
+          <button
+            onClick={loadData}
+            disabled={isLoading}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh History</span>
+          </button>
+        </div>
       </div>
 
       {/* Honest Push vs SMS Separation Notice */}
@@ -671,24 +757,99 @@ export const NotificationsSection: React.FC<NotificationsSectionProps> = ({
                       Audience: <strong className="font-mono">{notif.target_audience}</strong> · By:{' '}
                       <span className="font-mono">{notif.sent_by}</span>
                     </span>
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-2 flex-wrap">
                       {notif.scheduled_at && (
                         <span className="text-blue-700 font-mono text-[10px]">
                           Scheduled: {new Date(notif.scheduled_at).toLocaleString()}
                         </span>
                       )}
                       <span>{new Date(notif.sent_at).toLocaleString()}</span>
+                      {(notif.delivery_status === 'failed' ||
+                        notif.delivery_status === 'partial' ||
+                        notif.delivery_status === 'queued') && (
+                        <button
+                          type="button"
+                          disabled={retryingId === notif.id}
+                          onClick={() => handleRetryFailed(notif.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold text-amber-800 bg-amber-100 hover:bg-amber-200 rounded cursor-pointer disabled:opacity-60"
+                          title="Retry sending only to unsent/failed devices without duplicating the notification"
+                        >
+                          {retryingId === notif.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3 h-3" />
+                          )}
+                          Retry Failed
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDeliveryLogs(notif.id)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold text-slate-700 bg-slate-200/80 hover:bg-slate-300/70 rounded cursor-pointer"
+                        title="Inspect per-device delivery status and errors"
+                      >
+                        {expandedNotifId === notif.id ? (
+                          <ChevronUp className="w-3 h-3" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3" />
+                        )}
+                        Logs
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleResend(notif)}
                         className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded cursor-pointer"
-                        title="Load into composer to resend"
+                        title="Copy title and message into composer"
                       >
-                        <RotateCcw className="w-3 h-3" />
-                        Resend
+                        <Copy className="w-3 h-3" />
+                        Copy to Composer
                       </button>
                     </div>
                   </div>
+
+                  {expandedNotifId === notif.id && (
+                    <div className="mt-2 pt-2 border-t border-slate-200/80">
+                      {deliveryLogsById[notif.id]?.loading ? (
+                        <div className="text-[11px] text-slate-500 flex items-center gap-1.5 py-1">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Loading per-device delivery logs...
+                        </div>
+                      ) : deliveryLogsById[notif.id]?.error ? (
+                        <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 font-mono">
+                          {deliveryLogsById[notif.id].error}
+                        </p>
+                      ) : (deliveryLogsById[notif.id]?.logs || []).length === 0 ? (
+                        <p className="text-[11px] text-slate-500 py-1">
+                          No device delivery attempts recorded in <code className="font-mono">public.notification_deliveries</code> yet.
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                          {deliveryLogsById[notif.id].logs.map(log => (
+                            <div
+                              key={log.id}
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 bg-white border border-slate-200 rounded px-2.5 py-1.5 text-[10px]"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`font-bold uppercase ${
+                                    log.status === 'sent' ? 'text-emerald-700' : 'text-rose-700'
+                                  }`}
+                                >
+                                  {log.status}
+                                </span>
+                                <span className="font-mono text-slate-600">
+                                  User: {log.user_id.slice(0, 8)}…
+                                </span>
+                              </div>
+                              <div className="font-mono text-slate-500 truncate max-w-xs">
+                                {log.error_message || log.fcm_message_id || (log.sent_at ? new Date(log.sent_at).toLocaleString() : '—')}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

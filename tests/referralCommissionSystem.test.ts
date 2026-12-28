@@ -388,7 +388,7 @@ test('User Referral Dashboard view computes metrics accurately and exposes zero 
   assert.doesNotMatch(serialized, /9888877771|9888877772|9777766666|9999900001/);
 });
 
-test('UI & Service integration checks: Super Admin gating, isolated member auth client, and mandatory referral portal', () => {
+test('UI & Service integration checks: Super Admin gating, isolated member auth client, and optional referral portal', () => {
   const referralSectionSrc = readProjectFile(
     'src/components/admin/sections/ReferralManagementSection.tsx'
   );
@@ -417,8 +417,9 @@ test('UI & Service integration checks: Super Admin gating, isolated member auth 
   assert.match(serviceSrc, /requireSuperAdmin\(\)/);
   assert.match(serviceSrc, /update_referral_commission_settings/);
 
-  // Member Referral Portal enforces mandatory referral code on signup and connects via Navbar/App
+  // Member Referral Portal allows optional referral code on signup and connects via Navbar/App
   assert.match(portalModalSrc, /Sponsor Referral Number/);
+  assert.match(portalModalSrc, /\(Optional\)/);
   assert.match(portalModalSrc, /My Referral ID/);
   assert.match(portalModalSrc, /Total Referred Users/);
   assert.match(portalModalSrc, /Pending Referral Rewards/);

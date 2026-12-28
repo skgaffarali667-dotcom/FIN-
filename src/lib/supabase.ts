@@ -378,9 +378,9 @@ export async function testSupabaseConnection(): Promise<{
       tableExists = !isMissing;
     }
 
-    // 3. Test storage query
-    const { data: buckets, error: storageError } = await client.storage.listBuckets();
-    const bucketExists = !storageError && Array.isArray(buckets) && buckets.some(b => b.name === APK_BUCKET_NAME);
+    // 3. Test storage bucket existence without trusting storage.from(bucket).list() which returns 200 [] on missing buckets
+    const bucketProbe = await checkStorageBucketExists(APK_BUCKET_NAME);
+    const bucketExists = bucketProbe.exists;
 
     if (!tableExists) {
       return {
@@ -395,7 +395,9 @@ export async function testSupabaseConnection(): Promise<{
       connected: true,
       tableExists,
       bucketExists,
-      message: 'Supabase Authentication, Database, and Storage are fully operational!',
+      message: bucketExists
+        ? 'Supabase Authentication, Database, and Storage are fully operational!'
+        : `Connected to Supabase Database, but Storage bucket "${APK_BUCKET_NAME}" was not found. Create it before uploading APKs.`,
     };
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
@@ -410,6 +412,9 @@ export async function testSupabaseConnection(): Promise<{
 
 /**
  * Checks whether a specific Supabase Storage bucket exists.
+ * Note: Supabase Storage object .list() can return HTTP 200 [] even for a non-existent
+ * bucket under anon/authenticated sessions, so we probe the public object endpoint and
+ * explicitly detect NoSuchBucket / "Bucket not found".
  */
 export async function checkStorageBucketExists(bucketName: string = APK_BUCKET_NAME): Promise<{
   exists: boolean;
@@ -417,18 +422,72 @@ export async function checkStorageBucketExists(bucketName: string = APK_BUCKET_N
   error?: string;
 }> {
   const client = getSupabase();
-  if (!client) {
+  const config = getSupabaseConfig();
+  if (!client || !config.isConfigured) {
     return { exists: false, bucketsFound: [], error: 'Supabase client not connected' };
   }
   try {
     const { data, error } = await client.storage.listBuckets();
-    if (error) {
-      return { exists: false, bucketsFound: [], error: error.message };
+    const found = !error && Array.isArray(data) ? data.map(b => b.name) : [];
+    if (found.includes(bucketName)) {
+      return {
+        exists: true,
+        bucketsFound: found,
+      };
     }
-    const found = Array.isArray(data) ? data.map(b => b.name) : [];
+
+    const baseUrl = normalizeSupabaseUrl(config.url);
+    const probeUrl = `${baseUrl}/storage/v1/object/public/${encodeURIComponent(bucketName)}/__finvoyage_bucket_probe__.apk`;
+    const probeRes = await fetch(probeUrl, { method: 'GET' });
+    const probeText = await probeRes.text().catch(() => '');
+    const lowerText = probeText.toLowerCase();
+
+    if (
+      lowerText.includes('nosuchbucket') ||
+      lowerText.includes('bucket not found')
+    ) {
+      return {
+        exists: false,
+        bucketsFound: found,
+        error: `Bucket "${bucketName}" does not exist (NoSuchBucket).`,
+      };
+    }
+
+    // Also try authenticated bucket metadata GET if a session exists
+    const { data: sessionData } = await client.auth.getSession();
+    const bearer = sessionData.session?.access_token || config.anonKey;
+    const metaRes = await fetch(`${baseUrl}/storage/v1/bucket/${encodeURIComponent(bucketName)}`, {
+      method: 'GET',
+      headers: {
+        apikey: config.anonKey,
+        Authorization: `Bearer ${bearer}`,
+      },
+    });
+    const metaText = await metaRes.text().catch(() => '');
+    const lowerMeta = metaText.toLowerCase();
+
+    if (
+      lowerMeta.includes('nosuchbucket') ||
+      lowerMeta.includes('bucket not found')
+    ) {
+      return {
+        exists: false,
+        bucketsFound: found,
+        error: `Bucket "${bucketName}" does not exist (NoSuchBucket).`,
+      };
+    }
+
+    if (metaRes.ok || probeRes.ok || lowerText.includes('object not found')) {
+      return {
+        exists: true,
+        bucketsFound: Array.from(new Set([...found, bucketName])),
+      };
+    }
+
     return {
-      exists: found.includes(bucketName),
+      exists: false,
       bucketsFound: found,
+      error: metaText || probeText || error?.message || `Bucket check returned HTTP ${probeRes.status}`,
     };
   } catch (err: any) {
     return { exists: false, bucketsFound: [], error: err.message || String(err) };

@@ -8,6 +8,7 @@ import {
   isNetworkOnline,
   normalizeSupabaseUrl,
 } from './supabase';
+import { APK_PACKAGE_NAME, MAX_APK_SIZE_BYTES } from './apkUtils';
 import { requireSuperAdmin } from './authService';
 import {
   getExposedTableInfo,
@@ -16,6 +17,28 @@ import {
   logAdminActivity,
 } from './finvoyageService';
 import { ApkMigrationInspection } from './sqlScripts';
+
+const EDITABLE_RELEASE_FIELDS = new Set<keyof AppRelease>([
+  'version_name',
+  'release_title',
+  'release_notes',
+  'min_android_version',
+  'architecture',
+  'is_published',
+  'is_latest',
+  'is_mandatory',
+]);
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 export interface UploadProgressInfo {
   percent: number;
@@ -95,6 +118,7 @@ export async function fetchPublishedReleases(): Promise<{
     const { data, error } = await supabase
       .from('app_releases')
       .select('*')
+      .eq('package_name', APK_PACKAGE_NAME)
       .eq('is_published', true)
       .order('is_latest', { ascending: false })
       .order('version_code', { ascending: false });
@@ -107,8 +131,19 @@ export async function fetchPublishedReleases(): Promise<{
       };
     }
 
+    const normalized = Array.isArray(data)
+      ? data
+          .map(normalizeReleaseRow)
+          .filter(
+            r =>
+              r.is_published &&
+              r.package_name === APK_PACKAGE_NAME &&
+              isValidHttpsUrl(r.apk_download_url)
+          )
+      : [];
+
     return {
-      releases: Array.isArray(data) ? data.map(normalizeReleaseRow) : [],
+      releases: normalized,
       source: 'supabase',
     };
   } catch (err: unknown) {
@@ -211,7 +246,7 @@ export async function verifyApkExistsInStorage(
     const { data, error } = await supabase.storage
       .from(APK_BUCKET_NAME)
       .list(folder, {
-        limit: 20,
+        limit: 100,
         search: fileName,
       });
 
@@ -283,7 +318,23 @@ export async function uploadApkFile(
     );
   }
 
-  const safeVersion = versionName.replace(/[^a-zA-Z0-9.-]/g, '_');
+  if (!file.name.toLowerCase().endsWith('.apk')) {
+    throw new Error('Only Android APK (.apk) files are allowed.');
+  }
+  if (!Number.isFinite(file.size) || file.size < 1024) {
+    throw new Error('Selected APK file is empty or corrupt (under 1 KB).');
+  }
+  if (file.size > MAX_APK_SIZE_BYTES) {
+    throw new Error('Selected APK file exceeds the 300 MB maximum upload size.');
+  }
+  if (!versionName.trim()) {
+    throw new Error('Version Name is required before uploading.');
+  }
+  if (!Number.isInteger(versionCode) || versionCode <= 0) {
+    throw new Error('Version Code must be a positive integer.');
+  }
+
+  const safeVersion = versionName.trim().replace(/[^a-zA-Z0-9.-]/g, '_');
   const filePath = `releases/finvoyage-v${safeVersion}-${versionCode}.apk`;
   const baseUrl = normalizeSupabaseUrl(config.url);
   const uploadUrl = `${baseUrl}/storage/v1/object/${APK_BUCKET_NAME}/${filePath}`;
@@ -362,6 +413,10 @@ export async function uploadApkFile(
     .from(APK_BUCKET_NAME)
     .getPublicUrl(filePath);
 
+  if (!urlData?.publicUrl || !isValidHttpsUrl(urlData.publicUrl)) {
+    throw new Error('Could not derive a valid HTTPS download URL for the uploaded APK.');
+  }
+
   return {
     path: filePath,
     publicUrl: urlData.publicUrl,
@@ -373,7 +428,8 @@ export async function uploadApkFile(
  */
 export function validateVersionSafety(
   newVersionCode: number,
-  existingReleases: AppRelease[]
+  existingReleases: AppRelease[],
+  newVersionName?: string
 ): { valid: boolean; reason?: string } {
   if (!Number.isInteger(newVersionCode) || newVersionCode <= 0) {
     return { valid: false, reason: 'Version code must be a positive integer.' };
@@ -385,6 +441,19 @@ export function validateVersionSafety(
       valid: false,
       reason: `Version code ${newVersionCode} is already used by version ${duplicate.version_name}. Each release must have a unique version code.`,
     };
+  }
+
+  const normalizedName = String(newVersionName || '').trim().toLowerCase();
+  if (normalizedName) {
+    const duplicateName = existingReleases.find(
+      r => String(r.version_name || '').trim().toLowerCase() === normalizedName
+    );
+    if (duplicateName) {
+      return {
+        valid: false,
+        reason: `Version name "${newVersionName?.trim()}" is already used by version code ${duplicateName.version_code}. Each release must have a unique version name.`,
+      };
+    }
   }
 
   const published = existingReleases.filter(r => r.is_published);
@@ -424,14 +493,27 @@ export async function createReleaseRecord(
   if (!Number.isInteger(releaseData.version_code) || releaseData.version_code <= 0) {
     throw new Error('Version Code must be a positive integer.');
   }
-  if (releaseData.package_name !== 'com.aistudio.finvoyage.bktix') {
-    throw new Error('Invalid APK package name. Expected "com.aistudio.finvoyage.bktix".');
+  if (!releaseData.apk_file_name.toLowerCase().endsWith('.apk')) {
+    throw new Error('APK file name must end with .apk.');
+  }
+  if (!releaseData.apk_file_path || releaseData.apk_file_path.includes('..')) {
+    throw new Error('Invalid APK storage path.');
+  }
+  if (!isValidHttpsUrl(releaseData.apk_download_url)) {
+    throw new Error('APK download URL must be a valid HTTPS URL.');
+  }
+  if (releaseData.package_name !== APK_PACKAGE_NAME) {
+    throw new Error(`Invalid APK package name. Expected "${APK_PACKAGE_NAME}".`);
   }
   if (!/^[a-f0-9]{64}$/i.test(releaseData.sha256_checksum || '')) {
     throw new Error('Invalid SHA-256 checksum format. Must be a 64-character hex digest.');
   }
-  if (!releaseData.file_size_bytes || releaseData.file_size_bytes <= 0) {
-    throw new Error('APK file size must be greater than 0 bytes.');
+  if (
+    !Number.isFinite(releaseData.file_size_bytes) ||
+    releaseData.file_size_bytes <= 0 ||
+    releaseData.file_size_bytes > MAX_APK_SIZE_BYTES
+  ) {
+    throw new Error('APK file size must be between 1 byte and 300 MB.');
   }
 
   // Always verify Storage object exists before creating release row (prevents publishing broken links)
@@ -447,9 +529,47 @@ export async function createReleaseRecord(
   }
 
   const effectiveLatest = Boolean(releaseData.is_published && releaseData.is_latest);
+
+  const basePayload: Record<string, any> = {
+    version_name: releaseData.version_name.trim(),
+    version_code: releaseData.version_code,
+    release_title: (releaseData.release_title || `FINVOYAGE v${releaseData.version_name.trim()}`).trim(),
+    release_notes: releaseData.release_notes.trim(),
+    apk_file_name: releaseData.apk_file_name,
+    apk_file_path: releaseData.apk_file_path,
+    apk_download_url: releaseData.apk_download_url,
+    file_size_bytes: Math.trunc(releaseData.file_size_bytes),
+    sha256_checksum: releaseData.sha256_checksum.toLowerCase(),
+    min_android_version: releaseData.min_android_version,
+    architecture: releaseData.architecture,
+    package_name: releaseData.package_name,
+    is_published: Boolean(releaseData.is_published),
+    is_latest: effectiveLatest,
+    is_mandatory: Boolean(releaseData.is_mandatory),
+    download_count: 0,
+  };
+
+  if (UUID_REGEX.test(adminCtx.userId)) {
+    basePayload.created_by = adminCtx.userId;
+  }
+
+  // Insert directly first so the database trigger handles single-latest atomically
+  // without leaving a window where no release is marked latest.
+  let { data, error } = await supabase
+    .from('app_releases')
+    .insert([basePayload])
+    .select()
+    .single();
+
   let previousLatestId: string | null = null;
 
-  if (effectiveLatest) {
+  // Fallback only if an older DB lacks the trigger and raises unique violation on uq_app_releases_single_latest
+  if (
+    effectiveLatest &&
+    error &&
+    error.code === '23505' &&
+    error.message.toLowerCase().includes('uq_app_releases_single_latest')
+  ) {
     const { data: prevRows } = await supabase
       .from('app_releases')
       .select('id')
@@ -462,37 +582,16 @@ export async function createReleaseRecord(
         .from('app_releases')
         .update({ is_latest: false })
         .eq('id', previousLatestId);
+
+      const retryLatest = await supabase
+        .from('app_releases')
+        .insert([basePayload])
+        .select()
+        .single();
+      data = retryLatest.data;
+      error = retryLatest.error;
     }
   }
-
-  const basePayload: Record<string, any> = {
-    version_name: releaseData.version_name.trim(),
-    version_code: releaseData.version_code,
-    release_title: (releaseData.release_title || `FINVOYAGE v${releaseData.version_name.trim()}`).trim(),
-    release_notes: releaseData.release_notes.trim(),
-    apk_file_name: releaseData.apk_file_name,
-    apk_file_path: releaseData.apk_file_path,
-    apk_download_url: releaseData.apk_download_url,
-    file_size_bytes: releaseData.file_size_bytes,
-    sha256_checksum: releaseData.sha256_checksum,
-    min_android_version: releaseData.min_android_version,
-    architecture: releaseData.architecture,
-    package_name: releaseData.package_name,
-    is_published: Boolean(releaseData.is_published),
-    is_latest: effectiveLatest,
-    is_mandatory: Boolean(releaseData.is_mandatory),
-    download_count: 0,
-  };
-
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(adminCtx.userId)) {
-    basePayload.created_by = adminCtx.userId;
-  }
-
-  let { data, error } = await supabase
-    .from('app_releases')
-    .insert([basePayload])
-    .select()
-    .single();
 
   // Backward-compatible retry if release_title column has not been added via SQL migration yet
   if (
@@ -510,7 +609,6 @@ export async function createReleaseRecord(
   }
 
   if (error || !data) {
-    // Rollback previous latest marker if we cleared it
     if (previousLatestId) {
       try {
         await supabase
@@ -558,11 +656,28 @@ export async function updateRelease(
     throw new Error('Supabase connection is required to update APK releases.');
   }
 
-  const cleanUpdates: Record<string, any> = { ...updates };
+  // Strictly allowlist editable metadata & status fields (never mutate checksum/size/path/counters/owner)
+  const cleanUpdates: Record<string, any> = {};
+  for (const [key, value] of Object.entries(updates)) {
+    if (EDITABLE_RELEASE_FIELDS.has(key as keyof AppRelease) && value !== undefined) {
+      cleanUpdates[key] = typeof value === 'string' ? value.trim() : value;
+    }
+  }
+
+  if (Object.keys(cleanUpdates).length === 0) {
+    throw new Error('No valid editable release fields provided.');
+  }
+  if ('version_name' in cleanUpdates && !cleanUpdates.version_name) {
+    throw new Error('Version Name cannot be empty.');
+  }
 
   // Safety guard: inactive releases cannot remain marked as latest
   if (cleanUpdates.is_published === false) {
     cleanUpdates.is_latest = false;
+  }
+
+  if (cleanUpdates.is_latest === true) {
+    cleanUpdates.is_published = true;
   }
 
   // Verify Storage binary before activating or setting as latest
@@ -583,15 +698,6 @@ export async function updateRelease(
     }
   }
 
-  if (cleanUpdates.is_latest === true) {
-    cleanUpdates.is_published = true;
-    await supabase
-      .from('app_releases')
-      .update({ is_latest: false })
-      .neq('id', id)
-      .eq('is_latest', true);
-  }
-
   let { error } = await supabase
     .from('app_releases')
     .update({
@@ -599,6 +705,29 @@ export async function updateRelease(
       updated_at: new Date().toISOString(),
     })
     .eq('id', id);
+
+  // Fallback only if DB lacks single-latest trigger and raises unique index violation
+  if (
+    cleanUpdates.is_latest === true &&
+    error &&
+    error.code === '23505' &&
+    error.message.toLowerCase().includes('uq_app_releases_single_latest')
+  ) {
+    await supabase
+      .from('app_releases')
+      .update({ is_latest: false })
+      .neq('id', id)
+      .eq('is_latest', true);
+
+    const retryLatest = await supabase
+      .from('app_releases')
+      .update({
+        ...cleanUpdates,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id);
+    error = retryLatest.error;
+  }
 
   if (
     error &&
@@ -858,12 +987,15 @@ export async function fetchLatestAndroidReleaseApiPreview(): Promise<{
  */
 export async function recordApkDownload(releaseId: string): Promise<void> {
   const supabase = getSupabase();
-  if (!supabase) return;
+  if (!supabase || !UUID_REGEX.test(releaseId || '')) return;
 
   try {
     const rpcExists = await isRpcAvailableInOpenApi('increment_release_downloads');
     if (rpcExists === false) return;
-    await supabase.rpc('increment_release_downloads', { release_id: releaseId });
+    const { error } = await supabase.rpc('increment_release_downloads', { release_id: releaseId });
+    if (error) {
+      console.warn('Could not record download counter via RPC:', error.message);
+    }
   } catch (err) {
     console.warn('Could not record download counter via RPC:', err);
   }
@@ -977,11 +1109,17 @@ export async function inspectApkMigrationState(): Promise<ApkMigrationInspection
       }
     }
 
-    // Zero-error RPC detection from OpenAPI paths when available
+    // Zero-error RPC detection from OpenAPI paths when available;
+    // when OpenAPI is restricted (401), safely probe read-only get_latest_apk_release()
     if (fullSchema.ok) {
       baseInspection.isSuperAdminRpcExists = exposedRpcSet.has('is_super_admin');
       baseInspection.latestApkRpcExists = exposedRpcSet.has('get_latest_apk_release');
       baseInspection.incrementDownloadsRpcExists = exposedRpcSet.has('increment_release_downloads');
+    } else {
+      const { error: latestRpcErr } = await supabase.rpc('get_latest_apk_release');
+      baseInspection.latestApkRpcExists =
+        !latestRpcErr ||
+        (latestRpcErr.code !== 'PGRST202' && latestRpcErr.code !== '42883');
     }
 
     return baseInspection;

@@ -470,9 +470,9 @@ test('Security & Integrity: mobile-auth-bridge avoids rawMobile filter injection
   assert.match(helpDesk, /setSelectedTicket\(null\)/);
 });
 
-test('Production Alignment: WhatsApp Help & Support (+91 7439784235), fin-two-lac.vercel.app URLs, Edge CORS & payment-receipts storage', () => {
-  assert.equal(OFFICIAL_WEBSITE_URL, 'https://fin-two-lac.vercel.app/');
-  assert.equal(OFFICIAL_WEBSITE_HOST, 'fin-two-lac.vercel.app');
+test('Production Alignment: WhatsApp Help & Support (+91 7439784235), finvoyage.xyz URLs, Edge CORS & payment-receipts storage', () => {
+  assert.equal(OFFICIAL_WEBSITE_URL, 'https://finvoyage.xyz/');
+  assert.equal(OFFICIAL_WEBSITE_HOST, 'finvoyage.xyz');
   assert.equal(WHATSAPP_SUPPORT_NUMBER, '+91 7439784235');
   assert.equal(WHATSAPP_SUPPORT_MESSAGE, 'Hello FINVOYAGE Support, I need help with my account.');
   assert.equal(
@@ -491,7 +491,7 @@ test('Production Alignment: WhatsApp Help & Support (+91 7439784235), fin-two-la
   }
 
   const androidModal = readProjectFile('src/components/admin/AndroidIntegrationModal.tsx');
-  assert.match(androidModal, /https:\/\/fin-two-lac\.vercel\.app\//);
+  assert.match(androidModal, /https:\/\/finvoyage\.xyz\//);
   assert.match(androidModal, /openOfficialUpdatePage/);
 
   for (const fnFile of [

@@ -508,7 +508,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     APK Synced
                   </span>
                 </div>
-                <p className="text-[10px] text-slate-400 font-mono">fin-two-lac.vercel.app/admin</p>
+                <p className="text-[10px] text-slate-400 font-mono">finvoyage.xyz/admin</p>
               </div>
             </div>
           </div>
@@ -756,7 +756,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {activeTab === 'settings' && isTabPermitted('settings') && <AppSettingsSection />}
 
             {(activeTab === 'apk_version_management' || activeTab === 'apk_releases') &&
-              isTabPermitted('apk_version_management') && (
+              isSuperAdmin && (
                 <ApkVersionManagementSection
                   releases={releases}
                   releasesError={releasesError}
@@ -766,7 +766,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 />
               )}
 
-            {activeTab === 'apk_upload' && isTabPermitted('apk_upload') && (
+            {activeTab === 'apk_upload' && isSuperAdmin && (
               <ApkVersionManagementSection
                 releases={releases}
                 releasesError={releasesError}

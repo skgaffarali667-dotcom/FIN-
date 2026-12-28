@@ -40,6 +40,7 @@ export const UserReferralDashboardModal: React.FC<UserReferralDashboardModalProp
   const [mobile, setMobile] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
   const [referralCode, setReferralCode] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -92,7 +93,8 @@ export const UserReferralDashboardModal: React.FC<UserReferralDashboardModalProp
         mobile,
         password,
         fullName: authMode === 'signup' ? fullName : undefined,
-        referralCode: authMode === 'signup' ? referralCode : undefined,
+        email: authMode === 'signup' && email.trim() ? email.trim() : undefined,
+        referralCode: authMode === 'signup' && referralCode.trim() ? referralCode.trim() : undefined,
       });
       setSessionBundle(res.session);
       setDashboard(res.dashboard);
@@ -240,7 +242,7 @@ export const UserReferralDashboardModal: React.FC<UserReferralDashboardModalProp
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Register with Referral
+                    Create Account
                   </button>
                 </div>
 
@@ -293,22 +295,36 @@ export const UserReferralDashboardModal: React.FC<UserReferralDashboardModalProp
                   </div>
 
                   {authMode === 'signup' && (
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Sponsor Referral Number <span className="text-rose-600">*</span>
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={referralCode}
-                        onChange={e => setReferralCode(e.target.value.toUpperCase())}
-                        placeholder="e.g. FV-1024 or 1024"
-                        className="w-full px-3.5 py-2.5 text-sm font-mono uppercase border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                      />
-                      <p className="text-[11px] text-slate-500 mt-1">
-                        Mandatory: enter an active member&apos;s Referral ID to complete registration.
-                      </p>
-                    </div>
+                    <>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                          Email Address <span className="text-slate-400 font-medium">(Optional)</span>
+                        </label>
+                        <input
+                          type="email"
+                          value={email}
+                          onChange={e => setEmail(e.target.value)}
+                          placeholder="e.g. you@example.com (optional)"
+                          className="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                          Sponsor Referral Number{' '}
+                          <span className="text-slate-400 font-medium">(Optional)</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={referralCode}
+                          onChange={e => setReferralCode(e.target.value.toUpperCase())}
+                          placeholder="e.g. FV100001 (leave blank if none)"
+                          className="w-full px-3.5 py-2.5 text-sm font-mono uppercase border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                        />
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Optional: leave blank to register normally, or enter an active member&apos;s Referral ID to link your sponsor.
+                        </p>
+                      </div>
+                    </>
                   )}
 
                   <button
