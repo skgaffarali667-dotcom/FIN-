@@ -1202,3 +1202,173 @@ test('WalletManagementSection, LiveUsersSection, ReportsSection, and AdminDashbo
   assert.match(usersSrc, /table === 'wallet_transactions'/);
   assert.match(walletSrc, /Wallet Ledger Permission Denied/);
 });
+
+test('approveDepositAtomic calls RPC directly with exact parameters even when OpenAPI fails or cached anon spec lacks it, and classifies errors accurately', async () => {
+  const superAdminId = 'a2163b72-9f0a-4352-9472-b574858e500e';
+  const superAdminEmail = 'skimraiali786@gmail.com';
+  const superJwt = createFakeJwt({ sub: superAdminId, email: superAdminEmail, aal: 'aal2' });
+
+  let openApiCalls = 0;
+  let lastOpenApiAuth = '';
+  let rpcPayload: Record<string, unknown> | null = null;
+  let directPaymentWrites = 0;
+  let rpcMode: 'ok' | 'schema_cache' | 'missing' | 'permission' | 'exec_fail' = 'ok';
+
+  const cleanup = await setupMockSupabase(async (url, init) => {
+    if (url.includes('/auth/v1/token?grant_type=password') || url.includes('/auth/v1/user')) {
+      return {
+        status: 200,
+        body: {
+          access_token: superJwt,
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'super-ref',
+          user: {
+            id: superAdminId,
+            email: superAdminEmail,
+            email_confirmed_at: '2026-01-01T00:00:00Z',
+            app_metadata: {},
+            user_metadata: { full_name: 'Super Admin' },
+            factors: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }],
+          },
+        },
+      };
+    }
+    if (url.includes('/auth/v1/factors')) {
+      return { status: 200, body: [{ id: 'totp-super-1', factor_type: 'totp', status: 'verified' }] };
+    }
+    if (url.includes('/auth/v1/logout')) {
+      return { status: 204, body: {} };
+    }
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      openApiCalls++;
+      const headers = new Headers(init?.headers);
+      lastOpenApiAuth = headers.get('authorization') || '';
+      if (!lastOpenApiAuth.includes(superJwt)) {
+        // Anon OpenAPI spec omits authenticated-only RPC
+        return {
+          status: 200,
+          body: { paths: { '/users': { get: {} } }, definitions: { users: { properties: { id: { type: 'integer' } } } } },
+        };
+      }
+      // Simulate OpenAPI unavailable for authenticated session
+      return { status: 403, body: { message: 'OpenAPI restricted' } };
+    }
+    if (url.includes('/rest/v1/admin_users')) {
+      return {
+        status: 200,
+        body: {
+          id: superAdminId,
+          identifier: superAdminEmail,
+          full_name: 'Super Admin',
+          role: 'super_admin',
+          permissions: { payments: true },
+          is_active: true,
+        },
+      };
+    }
+    if (url.includes('/rest/v1/rpc/approve_deposit_atomic')) {
+      rpcPayload = JSON.parse(String(init?.body || '{}'));
+      if (rpcMode === 'ok') return { status: 204, body: null };
+      if (rpcMode === 'schema_cache') {
+        return {
+          status: 404,
+          body: {
+            code: 'PGRST202',
+            message: 'Could not find the function public.approve_deposit_atomic(p_admin_email, p_note, p_tx_id) in the schema cache',
+          },
+        };
+      }
+      if (rpcMode === 'missing') {
+        return {
+          status: 404,
+          body: { code: '42883', message: 'function public.approve_deposit_atomic(uuid, text, text) does not exist' },
+        };
+      }
+      if (rpcMode === 'permission') {
+        return {
+          status: 403,
+          body: { code: '42501', message: 'permission denied for function approve_deposit_atomic' },
+        };
+      }
+      return {
+        status: 400,
+        body: { code: 'P0001', message: 'Duplicate UTR detected (UTR123456): already approved.' },
+      };
+    }
+    if (url.includes('/rest/v1/payment_requests') && (init?.method || 'GET').toUpperCase() !== 'GET') {
+      directPaymentWrites++;
+      return { status: 200, body: [] };
+    }
+    if (url.includes('/rest/v1/admin_activity_logs')) {
+      return { status: 201, body: [] };
+    }
+    return { status: 200, body: [] };
+  });
+
+  try {
+    const { signInAdmin } = await import('../src/lib/authService');
+    const { approveDepositAtomic, inspectPostgrestOpenApiFull } = await import(
+      '../src/lib/finvoyageService'
+    );
+
+    // Warm cache as anon (no approve_deposit_atomic exposed)
+    const anonSpec = await inspectPostgrestOpenApiFull(true);
+    assert.equal(anonSpec.ok, true);
+    assert.equal(anonSpec.rpcs.includes('approve_deposit_atomic'), false);
+    assert.equal(openApiCalls, 1);
+
+    // Sign in as authenticated MFA-verified Super Admin
+    const login = await signInAdmin(superAdminEmail, 'SuperPass#2026');
+    assert.equal(login.success, true);
+
+    // OpenAPI cache must NOT reuse anon cache after auth session change
+    const callsBefore = openApiCalls;
+    const authSpec = await inspectPostgrestOpenApiFull(false);
+    assert.ok(openApiCalls > callsBefore, 'Expected authenticated OpenAPI lookup to bypass anon cache');
+    assert.match(lastOpenApiAuth, new RegExp(superJwt));
+    assert.equal(authSpec.ok, false);
+
+    const tx: PaymentTransaction = {
+      id: '11111111-2222-3333-4444-555555555555',
+      user_id: 'user-uuid-1',
+      amount: 1000,
+      type: 'deposit',
+      status: 'pending',
+      source_table: 'payment_requests',
+      created_at: '2026-12-28T00:00:00Z',
+    };
+
+    // 1. Direct RPC invocation succeeds on void/204 even though OpenAPI failed
+    rpcMode = 'ok';
+    await approveDepositAtomic(tx, 'Verified UTR');
+    assert.deepEqual(rpcPayload, {
+      p_tx_id: '11111111-2222-3333-4444-555555555555',
+      p_admin_email: superAdminEmail,
+      p_note: 'Verified UTR',
+    });
+
+    // 2. Schema cache issue
+    rpcMode = 'schema_cache';
+    await assert.rejects(() => approveDepositAtomic(tx, 'Note'), { message: /^Schema cache issue:/i });
+
+    // 3. Function missing
+    rpcMode = 'missing';
+    await assert.rejects(() => approveDepositAtomic(tx, 'Note'), { message: /^Function missing:/i });
+
+    // 4. Permission denied
+    rpcMode = 'permission';
+    await assert.rejects(() => approveDepositAtomic(tx, 'Note'), { message: /^Permission denied/i });
+
+    // 5. Execution failure
+    rpcMode = 'exec_fail';
+    await assert.rejects(
+      () => approveDepositAtomic(tx, 'Note'),
+      { message: /^RPC execution failure.*Duplicate UTR/i }
+    );
+
+    assert.equal(directPaymentWrites, 0, 'Must never perform direct non-atomic payment_requests writes');
+  } finally {
+    await cleanup();
+  }
+});

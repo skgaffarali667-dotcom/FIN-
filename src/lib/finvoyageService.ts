@@ -220,6 +220,7 @@ export function sanitizeProofSource(raw?: string | null): string | undefined {
 interface OpenApiFullCache {
   fetchedAt: number;
   url: string;
+  bearerKey: string;
   ok: boolean;
   tables: OpenApiTableSchema[];
   columnTypes: Map<string, Record<string, string>>;
@@ -295,32 +296,35 @@ export async function inspectPostgrestOpenApiFull(forceRefresh = false): Promise
     cachedOpenApiFull = null;
   }
 
-  if (
-    !forceRefresh &&
-    cachedOpenApiFull &&
-    cachedOpenApiFull.url === config.url &&
-    Date.now() - cachedOpenApiFull.fetchedAt < 30000
-  ) {
-    return {
-      ok: cachedOpenApiFull.ok,
-      tables: cachedOpenApiFull.tables,
-      rpcs: cachedOpenApiFull.rpcs,
-    };
-  }
-
   try {
     const baseUrl = normalizeSupabaseUrl(config.url);
     const supabase = getSupabase();
     let bearer = config.anonKey;
+    let bearerKey = 'anon';
     if (supabase) {
       try {
         const { data } = await supabase.auth.getSession();
         if (data.session?.access_token) {
           bearer = data.session.access_token;
+          bearerKey = `auth:${data.session.user?.id || 'session'}:${bearer.slice(-16)}`;
         }
       } catch {
         // fallback anon
       }
+    }
+
+    if (
+      !forceRefresh &&
+      cachedOpenApiFull &&
+      cachedOpenApiFull.url === config.url &&
+      cachedOpenApiFull.bearerKey === bearerKey &&
+      Date.now() - cachedOpenApiFull.fetchedAt < 30000
+    ) {
+      return {
+        ok: cachedOpenApiFull.ok,
+        tables: cachedOpenApiFull.tables,
+        rpcs: cachedOpenApiFull.rpcs,
+      };
     }
 
     const res = await fetch(`${baseUrl}/rest/v1/`, {
@@ -362,6 +366,7 @@ export async function inspectPostgrestOpenApiFull(forceRefresh = false): Promise
     cachedOpenApiFull = {
       fetchedAt: Date.now(),
       url: config.url,
+      bearerKey,
       ok: true,
       tables,
       columnTypes,
@@ -3193,6 +3198,38 @@ export async function resolveSignedStorageUrl(
  * 1) For `fundora_bookings`, delegates to `verify_booking_payment_atomic` or guarded single-row seat confirmation (never credits cash wallet on seat booking).
  * 2) For `payment_requests` deposits, uses `approve_deposit_atomic` or guarded update + wallet credit with rollback safety.
  */
+function classifyRpcError(
+  rpcName: string,
+  rpcErr: { code?: string; message?: string; details?: string | null; hint?: string | null },
+  httpStatus?: number
+): string {
+  const code = String(rpcErr.code || '').trim();
+  const message = String(rpcErr.message || 'Unknown RPC error').trim();
+  const details = String(rpcErr.details || '').trim();
+  const combined = `${code} ${message} ${details}`.toLowerCase();
+  const ref = code || (httpStatus ? `HTTP ${httpStatus}` : 'RPC');
+
+  if (code === 'PGRST202' || combined.includes('schema cache')) {
+    return `Schema cache issue: PostgREST could not resolve public.${rpcName} (${ref}). Reload the API schema cache and confirm parameter types (p_tx_id uuid, p_admin_email text, p_note text). Details: ${message}`;
+  }
+  if (
+    code === '42883' ||
+    /function\s+.*does not exist/i.test(message) ||
+    (httpStatus === 404 && !combined.includes('permission'))
+  ) {
+    return `Function missing: public.${rpcName} was not found in Supabase (${ref}). Details: ${message}`;
+  }
+  if (
+    code === '42501' ||
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    /permission denied|insufficient privilege|not authorized|unauthorized|jwt|aal2|mfa/i.test(combined)
+  ) {
+    return `Permission denied executing public.${rpcName} (${ref}). Verify your session is MFA-verified and has required admin permissions. Details: ${message}`;
+  }
+  return `RPC execution failure in public.${rpcName} (${ref}): ${message}`;
+}
+
 export async function approveDepositAtomic(
   tx: PaymentTransaction,
   notes = 'Verified via Central Admin Panel'
@@ -3222,21 +3259,16 @@ export async function approveDepositAtomic(
     );
   }
 
-  const rpcAvailable = await isRpcAvailableInOpenApi('approve_deposit_atomic');
-  if (rpcAvailable !== true) {
-    throw new Error(
-      'Atomic RPC public.approve_deposit_atomic is not deployed in Supabase. Run Migration 01 first (non-atomic client deposit updates are disabled).'
-    );
-  }
-
-  const { error: rpcErr } = await supabase.rpc('approve_deposit_atomic', {
+  // Invoke the atomic RPC directly (do not hard-block on OpenAPI introspection, which can be
+  // unavailable, stale, or filtered by an earlier anon session). Never fall back to direct writes.
+  const { error: rpcErr, status: rpcStatus } = await supabase.rpc('approve_deposit_atomic', {
     p_tx_id: tx.id,
     p_admin_email: ctx.email,
     p_note: notes,
   });
 
   if (rpcErr) {
-    throw new Error(rpcErr.message);
+    throw new Error(classifyRpcError('approve_deposit_atomic', rpcErr, rpcStatus));
   }
 
   await logAdminActivity({
