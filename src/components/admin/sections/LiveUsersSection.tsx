@@ -42,6 +42,7 @@ import {
   adjustUserWallet,
   fetchWalletLedgerWithDiagnostics,
   fetchReferralsWithDiagnostics,
+  isRpcAvailableInOpenApi,
 } from '../../../lib/finvoyageService';
 import {
   countUserReferralsFromRecords,
@@ -154,8 +155,21 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
   const [adjustType, setAdjustType] = useState<'credit' | 'debit'>('credit');
   const [adjustReason, setAdjustReason] = useState('');
   const [isAdjusting, setIsAdjusting] = useState(false);
+  const [walletRpcStatus, setWalletRpcStatus] = useState<'checking' | 'available' | 'unavailable'>('checking');
   const walletAdjustIdempotencyRef = useRef<{ fingerprint: string; referenceId: string } | null>(null);
   const [referralsResult, setReferralsResult] = useState<FeatureQueryResult<ReferralRecord[]> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    isRpcAvailableInOpenApi('adjust_fundora_wallet_atomic').then(avail => {
+      if (!cancelled) {
+        setWalletRpcStatus(avail === true ? 'available' : 'unavailable');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedUserForWallet?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -170,16 +184,26 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
   }, [users.length]);
 
   useEffect(() => {
-    if (selectedUserForView) {
-      setAdminNotesDraft(selectedUserForView.admin_notes || '');
-      setProfileTab('overview');
+    if (!selectedUserForView) return;
+    setAdminNotesDraft(selectedUserForView.admin_notes || '');
+    setProfileTab('overview');
+    const loadUserLedger = () => {
       setIsLoadingLedger(true);
       fetchWalletLedgerWithDiagnostics(selectedUserForView.id).then(res => {
         setUserLedger(res.data);
         setUserLedgerNote(res.error);
         setIsLoadingLedger(false);
       });
-    }
+    };
+    loadUserLedger();
+    const handleRealtime = (event: Event) => {
+      const table = (event as CustomEvent<{ table?: string }>).detail?.table;
+      if (table === 'wallet_transactions') {
+        loadUserLedger();
+      }
+    };
+    window.addEventListener('finvoyage:realtime', handleRealtime);
+    return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, [selectedUserForView]);
 
   const getUserState = (u: UserProfile): UserActivityState =>
@@ -322,11 +346,12 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
   const handleWalletAdjustSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedUserForWallet || !adjustAmount || adjustAmount <= 0) return;
-    if (!selectedUserForWallet.wallet_balance_available) {
+    if (!selectedUserForWallet.wallet_balance_available || walletRpcStatus !== 'available') {
       setFeedback({
         type: 'error',
-        message:
-          'Wallet adjustment is unavailable: wallet_balance column and atomic RPC adjust_fundora_wallet_atomic are not verified on Supabase.',
+        message: !selectedUserForWallet.wallet_balance_available
+          ? 'Wallet adjustment is unavailable: wallet_balance data could not be loaded for this user.'
+          : 'Wallet adjustment is unavailable: atomic RPC adjust_fundora_wallet_atomic is not available on Supabase.',
       });
       return;
     }
@@ -608,7 +633,7 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                           {user.wallet_balance_available ? (
                             `₹${user.wallet_balance.toLocaleString()}`
                           ) : (
-                            <span className="text-[11px] font-sans font-semibold text-amber-700">Pending SQL</span>
+                            <span className="text-[11px] font-sans font-semibold text-amber-700">Unavailable</span>
                           )}
                         </div>
                         <div className="text-[10px] text-slate-500">
@@ -871,14 +896,18 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                         ₹{selectedUserForView.wallet_balance.toLocaleString()}
                       </span>
                     ) : (
-                      <span className="font-semibold text-amber-700">Unavailable (Pending SQL)</span>
+                      <span className="font-semibold text-amber-700">Unavailable</span>
                     )}
                   </div>
                   <div>
                     <span className="text-slate-400 block mb-0.5">Total Earning</span>
-                    <span className="font-extrabold text-emerald-700 font-mono">
-                      ₹{Number(selectedUserForView.total_earning || 0).toLocaleString()}
-                    </span>
+                    {selectedUserForView.total_earning !== undefined ? (
+                      <span className="font-extrabold text-emerald-700 font-mono">
+                        ₹{Number(selectedUserForView.total_earning).toLocaleString()}
+                      </span>
+                    ) : (
+                      <span className="font-semibold text-slate-400">Unavailable</span>
+                    )}
                   </div>
                   <div>
                     <span className="text-slate-400 block mb-0.5">Referral Code</span>
@@ -1031,6 +1060,10 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                     <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2" />
                     Loading ledger...
                   </div>
+                ) : userLedgerNote ? (
+                  <p className="text-rose-600 py-6 text-center font-medium">
+                    Unable to load wallet transactions for this user.
+                  </p>
                 ) : userLedger.length === 0 ? (
                   <p className="text-slate-400 italic py-6 text-center">
                     No entries found in public.wallet_transactions for this user.
@@ -1196,13 +1229,17 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
               Audited balance update in Supabase database for <strong>{selectedUserForWallet.full_name}</strong> (Current:{' '}
               {selectedUserForWallet.wallet_balance_available
                 ? `₹${selectedUserForWallet.wallet_balance.toLocaleString()}`
-                : 'Unavailable — wallet_balance column pending SQL'}
+                : 'Unavailable'}
               ).
             </p>
 
-            {!selectedUserForWallet.wallet_balance_available && (
+            {(!selectedUserForWallet.wallet_balance_available || walletRpcStatus !== 'available') && (
               <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
-                Wallet adjustment is unavailable until <code className="font-mono font-semibold">wallet_balance</code> and the atomic RPC <code className="font-mono font-semibold">adjust_fundora_wallet_atomic</code> are verified on Supabase. No balance changes will be simulated.
+                {walletRpcStatus === 'checking'
+                  ? 'Checking availability of atomic RPC adjust_fundora_wallet_atomic...'
+                  : !selectedUserForWallet.wallet_balance_available
+                  ? 'Wallet adjustment is unavailable because wallet_balance data could not be loaded for this user.'
+                  : 'Wallet adjustment is disabled because atomic RPC adjust_fundora_wallet_atomic is not available on Supabase. No balance changes will be simulated.'}
               </div>
             )}
 
@@ -1210,8 +1247,9 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
               <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-lg">
                 <button
                   type="button"
+                  disabled={!selectedUserForWallet.wallet_balance_available || walletRpcStatus !== 'available'}
                   onClick={() => setAdjustType('credit')}
-                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer ${
+                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     adjustType === 'credit' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'
                   }`}
                 >
@@ -1220,8 +1258,9 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={!selectedUserForWallet.wallet_balance_available || walletRpcStatus !== 'available'}
                   onClick={() => setAdjustType('debit')}
-                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer ${
+                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     adjustType === 'debit' ? 'bg-white text-rose-700 shadow-xs' : 'text-slate-600'
                   }`}
                 >
@@ -1236,7 +1275,7 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                   type="number"
                   required
                   min={1}
-                  disabled={!selectedUserForWallet.wallet_balance_available}
+                  disabled={!selectedUserForWallet.wallet_balance_available || walletRpcStatus !== 'available'}
                   value={adjustAmount}
                   onChange={e => setAdjustAmount(e.target.value ? Number(e.target.value) : '')}
                   placeholder="e.g. 500"
@@ -1249,7 +1288,7 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                 <input
                   type="text"
                   required
-                  disabled={!selectedUserForWallet.wallet_balance_available}
+                  disabled={!selectedUserForWallet.wallet_balance_available || walletRpcStatus !== 'available'}
                   value={adjustReason}
                   onChange={e => setAdjustReason(e.target.value)}
                   placeholder="e.g. Deposit verified / Winner prize credit"
@@ -1270,7 +1309,11 @@ export const LiveUsersSection: React.FC<LiveUsersSectionProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isAdjusting || !selectedUserForWallet.wallet_balance_available}
+                  disabled={
+                    isAdjusting ||
+                    !selectedUserForWallet.wallet_balance_available ||
+                    walletRpcStatus !== 'available'
+                  }
                   className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
                 >
                   {isAdjusting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}

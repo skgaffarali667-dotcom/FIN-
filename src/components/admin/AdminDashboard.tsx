@@ -404,6 +404,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setWinners(wRes.data);
       setTransactions(enrichedTransactions);
       setLastSyncedAt(new Date().toISOString());
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('finvoyage:realtime', { detail: { table: 'wallet_transactions' } })
+        );
+      }
     } catch (e) {
       console.warn('Data sync note:', e);
     } finally {

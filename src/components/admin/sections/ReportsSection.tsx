@@ -181,8 +181,13 @@ export const ReportsSection: React.FC<ReportsSectionProps> = ({
   const totalWithdrawn = withdrawalsSettled.reduce((sum, t) => sum + t.amount, 0);
 
   const walletColumnsAvailable =
-    filteredUsers.length === 0 || filteredUsers.some(u => Boolean(u.wallet_balance_available));
-  const totalWalletBalance = filteredUsers.reduce((sum, u) => sum + (u.wallet_balance || 0), 0);
+    !usersFailed &&
+    filteredUsers.length > 0 &&
+    filteredUsers.some(u => Boolean(u.wallet_balance_available));
+  const totalWalletBalance = filteredUsers.reduce(
+    (sum, u) => sum + (u.wallet_balance_available ? u.wallet_balance : 0),
+    0
+  );
   const totalWinnerPrizes = filteredWinners.reduce((sum, w) => sum + (w.prize_amount || 0), 0);
   const totalApkDownloads = releases.reduce((sum, r) => sum + (r.download_count || 0), 0);
 
@@ -670,7 +675,7 @@ export const ReportsSection: React.FC<ReportsSectionProps> = ({
                 {walletColumnsAvailable ? (
                   <span className="font-mono font-bold text-slate-900">₹{totalWalletBalance.toLocaleString()}</span>
                 ) : (
-                  <span className="font-sans font-bold text-amber-700">Unavailable (Pending SQL)</span>
+                  <span className="font-sans font-bold text-amber-700">Unavailable</span>
                 )}
               </div>
               <div className="flex justify-between text-slate-600">

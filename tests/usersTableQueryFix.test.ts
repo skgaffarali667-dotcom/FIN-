@@ -783,6 +783,7 @@ test('OpenAPI failure uses safe fallback columns including referral_code and aut
       'full_name',
       'referred_by',
       'is_active',
+      'wallet_balance',
       'total_earning',
       'role',
       'created_at',
@@ -1023,4 +1024,181 @@ test('17-column verified schema without is_blocked or admin_notes rejects block 
   } finally {
     await cleanup();
   }
+});
+
+test('Phase 2 wallet integration: public.users maps wallet_balance separately from total_earning and marks null/missing unavailable', async () => {
+  const requestedSelects: string[] = [];
+  const colsWithWallet = [
+    'id',
+    'mobile',
+    'full_name',
+    'referred_by',
+    'is_active',
+    'total_earning',
+    'role',
+    'bio',
+    'address',
+    'nominee_name',
+    'nominee_address',
+    'nominee_relation',
+    'profile_photo_base64',
+    'cover_photo_base64',
+    'created_at',
+    'referral_code',
+    'auth_user_id',
+    'wallet_balance',
+    'updated_at',
+  ];
+
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      const properties: Record<string, { type: string }> = {};
+      for (const col of [...colsWithWallet, 'password_hash']) {
+        properties[col] = { type: col === 'wallet_balance' || col === 'total_earning' ? 'number' : 'string' };
+      }
+      return {
+        status: 200,
+        body: {
+          paths: { '/users': { get: {} } },
+          definitions: { users: { properties } },
+        },
+      };
+    }
+
+    if (url.includes('/rest/v1/users')) {
+      requestedSelects.push(new URL(url).searchParams.get('select') || '');
+      return {
+        status: 200,
+        body: [
+          {
+            id: 101,
+            mobile: '9876540001',
+            full_name: 'Wallet User',
+            is_active: true,
+            wallet_balance: '1250.50',
+            total_earning: 9900,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          {
+            id: 102,
+            mobile: '9876540002',
+            full_name: 'Null Wallet User',
+            is_active: true,
+            wallet_balance: null,
+            total_earning: 5000,
+            created_at: '2026-12-02T00:00:00Z',
+          },
+        ],
+        headers: { 'content-range': '0-1/2' },
+      };
+    }
+    return { status: 404, body: { message: 'Not found' } };
+  });
+
+  try {
+    const { fetchUsersWithDiagnostics, inspectPostgrestOpenApiFull } = await import(
+      '../src/lib/finvoyageService'
+    );
+    await inspectPostgrestOpenApiFull(true);
+    const res = await fetchUsersWithDiagnostics();
+    assert.equal(res.status, 'success');
+    assert.equal(res.data.length, 2);
+
+    const selectCols = (requestedSelects[0] || '').split(',').map(s => s.trim());
+    assert.ok(selectCols.includes('wallet_balance'), 'must select wallet_balance from public.users');
+    assert.ok(!selectCols.includes('password_hash'), 'must never select password_hash');
+
+    const u1 = res.data[0];
+    assert.equal(u1.wallet_balance_available, true);
+    assert.equal(u1.wallet_balance, 1250.5);
+    assert.equal(u1.total_earning, 9900);
+
+    const u2 = res.data[1];
+    assert.equal(u2.wallet_balance_available, false, 'null wallet_balance must be marked unavailable');
+    assert.equal(u2.total_earning, 5000, 'total_earning must never substitute for wallet_balance');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('fetchWalletLedgerWithDiagnostics surfaces RLS permission errors visibly instead of returning empty success', async () => {
+  const cleanup = await setupMockSupabase(async (url) => {
+    if (url.endsWith('/rest/v1/') || url.includes('/rest/v1/?')) {
+      return {
+        status: 200,
+        body: {
+          paths: { '/wallet_transactions': { get: {} } },
+          definitions: {
+            wallet_transactions: {
+              properties: {
+                id: { type: 'string' },
+                user_id: { type: 'string' },
+                amount: { type: 'number' },
+                created_at: { type: 'string' },
+              },
+            },
+          },
+        },
+      };
+    }
+
+    if (url.includes('/rest/v1/wallet_transactions')) {
+      return {
+        status: 403,
+        body: { code: '42501', message: 'permission denied for table wallet_transactions' },
+      };
+    }
+    return { status: 404, body: { message: 'Not found' } };
+  });
+
+  try {
+    const { fetchWalletLedgerWithDiagnostics, inspectPostgrestOpenApiFull } = await import(
+      '../src/lib/finvoyageService'
+    );
+    await inspectPostgrestOpenApiFull(true);
+    const res = await fetchWalletLedgerWithDiagnostics();
+    assert.equal(res.status, 'error');
+    assert.equal(res.data.length, 0);
+    assert.match(res.error || '', /Permission denied reading public\.wallet_transactions/i);
+    assert.match(res.error || '', /42501/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('WalletManagementSection, LiveUsersSection, ReportsSection, and AdminDashboard enforce Phase 2 wallet guards', () => {
+  const walletSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/admin/sections/WalletManagementSection.tsx'),
+    'utf8'
+  );
+  const usersSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/admin/sections/LiveUsersSection.tsx'),
+    'utf8'
+  );
+  const reportsSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/admin/sections/ReportsSection.tsx'),
+    'utf8'
+  );
+  const dashboardSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/admin/AdminDashboard.tsx'),
+    'utf8'
+  );
+
+  // No empty-array fake ₹0 availability in WalletManagementSection or ReportsSection
+  assert.doesNotMatch(walletSrc, /users\.length\s*===\s*0\s*\|\|/);
+  assert.doesNotMatch(reportsSrc, /filteredUsers\.length\s*===\s*0\s*\|\|/);
+
+  // Both WalletManagementSection and LiveUsersSection gate manual adjustment on adjust_fundora_wallet_atomic
+  assert.match(walletSrc, /isRpcAvailableInOpenApi\('adjust_fundora_wallet_atomic'\)/);
+  assert.match(walletSrc, /disabled=\{isBusy \|\| !canAdjustSelectedUser\}/);
+  assert.match(usersSrc, /isRpcAvailableInOpenApi\('adjust_fundora_wallet_atomic'\)/);
+  assert.match(usersSrc, /walletRpcStatus !== 'available'/);
+
+  // Ledger refresh dispatched from AdminDashboard loadAllOperationalData and listened to in LiveUsersSection
+  assert.match(
+    dashboardSrc,
+    /new CustomEvent\('finvoyage:realtime',\s*\{\s*detail:\s*\{\s*table:\s*'wallet_transactions'\s*\}\s*\}\)/
+  );
+  assert.match(usersSrc, /table === 'wallet_transactions'/);
+  assert.match(walletSrc, /Wallet Ledger Permission Denied/);
 });

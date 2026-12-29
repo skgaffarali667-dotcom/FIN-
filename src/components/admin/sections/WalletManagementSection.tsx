@@ -11,7 +11,11 @@ import {
   X,
 } from 'lucide-react';
 import { UserProfile, PaymentTransaction, WalletLedgerEntry, FeatureQueryResult } from '../../../types/finvoyage';
-import { adjustUserWallet, fetchWalletLedgerWithDiagnostics } from '../../../lib/finvoyageService';
+import {
+  adjustUserWallet,
+  fetchWalletLedgerWithDiagnostics,
+  isRpcAvailableInOpenApi,
+} from '../../../lib/finvoyageService';
 
 interface WalletManagementSectionProps {
   users: UserProfile[];
@@ -37,6 +41,7 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
 
   const [ledgerRes, setLedgerRes] = useState<FeatureQueryResult<WalletLedgerEntry[]> | null>(null);
   const [isLoadingLedger, setIsLoadingLedger] = useState(false);
+  const [walletRpcStatus, setWalletRpcStatus] = useState<'checking' | 'available' | 'unavailable'>('checking');
 
   const loadLedger = async () => {
     setIsLoadingLedger(true);
@@ -44,6 +49,18 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
     setLedgerRes(res);
     setIsLoadingLedger(false);
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    isRpcAvailableInOpenApi('adjust_fundora_wallet_atomic').then(avail => {
+      if (!cancelled) {
+        setWalletRpcStatus(avail === true ? 'available' : 'unavailable');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedUser?.id]);
 
   useEffect(() => {
     if (subTab !== 'ledger') return;
@@ -58,12 +75,25 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
     return () => window.removeEventListener('finvoyage:realtime', handleRealtime);
   }, [subTab]);
 
+  const usersQueryFailed = usersDiagnostic?.status === 'error';
   const walletColumnsAvailable =
-    users.length === 0 || users.some(u => Boolean(u.wallet_balance_available));
+    !usersQueryFailed &&
+    users.length > 0 &&
+    users.some(u => Boolean(u.wallet_balance_available));
   const bonusColumnsAvailable =
-    users.length === 0 || users.some(u => Boolean(u.bonus_balance_available));
-  const totalBalance = users.reduce((acc, u) => acc + (u.wallet_balance || 0), 0);
-  const totalBonus = users.reduce((acc, u) => acc + (u.bonus_balance || 0), 0);
+    !usersQueryFailed &&
+    users.length > 0 &&
+    users.some(u => Boolean(u.bonus_balance_available));
+  const totalBalance = users.reduce(
+    (acc, u) => acc + (u.wallet_balance_available ? u.wallet_balance : 0),
+    0
+  );
+  const totalBonus = users.reduce(
+    (acc, u) => acc + (u.bonus_balance_available ? (u.bonus_balance ?? 0) : 0),
+    0
+  );
+  const canAdjustSelectedUser =
+    Boolean(selectedUser?.wallet_balance_available) && walletRpcStatus === 'available';
 
   const filteredUsers = users.filter(u => {
     const q = searchTerm.toLowerCase();
@@ -88,6 +118,16 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedUser || !amount || amount <= 0) return;
+    if (!selectedUser.wallet_balance_available || walletRpcStatus !== 'available') {
+      setFeedback({
+        type: 'error',
+        message:
+          !selectedUser.wallet_balance_available
+            ? 'Wallet adjustment is unavailable: wallet_balance data could not be loaded for this user.'
+            : 'Wallet adjustment is unavailable: atomic RPC public.adjust_fundora_wallet_atomic is not available in Supabase.',
+      });
+      return;
+    }
 
     const cleanReason = reason.trim() || 'Admin Manual Ledger Adjustment';
     const delta = type === 'credit' ? Number(amount) : -Number(amount);
@@ -175,10 +215,10 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
             Total User Wallets Balance
           </span>
           <div className="text-2xl font-black text-slate-900 font-mono tabular-nums">
-            {usersDiagnostic?.status === 'error' ? (
-              <span className="text-xs font-sans font-bold text-rose-600">Query failed</span>
+            {usersQueryFailed ? (
+              <span className="text-xs font-sans font-bold text-rose-600">Unavailable (Query failed)</span>
             ) : !walletColumnsAvailable ? (
-              <span className="text-xs font-sans font-bold text-amber-700">Unavailable (Pending SQL)</span>
+              <span className="text-xs font-sans font-bold text-amber-700">Unavailable</span>
             ) : (
               `₹${totalBalance.toLocaleString()}`
             )}
@@ -186,7 +226,9 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
           <span className="text-[11px] text-slate-400 mt-1 block">
             {walletColumnsAvailable
               ? 'Circulating in active Android accounts'
-              : 'wallet_balance column pending SQL migration'}
+              : usersQueryFailed
+              ? 'Unable to load wallet_balance from public.users'
+              : 'No verified wallet_balance data loaded'}
           </span>
         </div>
 
@@ -195,10 +237,10 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
             Total Promotional Bonus
           </span>
           <div className="text-2xl font-black text-amber-600 font-mono tabular-nums">
-            {usersDiagnostic?.status === 'error' ? (
-              <span className="text-xs font-sans font-bold text-rose-600">Query failed</span>
+            {usersQueryFailed ? (
+              <span className="text-xs font-sans font-bold text-rose-600">Unavailable (Query failed)</span>
             ) : !bonusColumnsAvailable ? (
-              <span className="text-xs font-sans font-bold text-amber-700">Unavailable (Pending SQL)</span>
+              <span className="text-xs font-sans font-bold text-amber-700">Unavailable</span>
             ) : (
               `₹${totalBonus.toLocaleString()}`
             )}
@@ -206,7 +248,7 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
           <span className="text-[11px] text-slate-400 mt-1 block">
             {bonusColumnsAvailable
               ? 'Granted via referral & welcome rewards'
-              : 'bonus_balance column pending SQL migration'}
+              : 'bonus_balance column not exposed in public.users'}
           </span>
         </div>
 
@@ -294,15 +336,15 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
                       {user.wallet_balance_available ? (
                         `₹${user.wallet_balance.toLocaleString()}`
                       ) : (
-                        <span className="text-[11px] font-sans font-semibold text-amber-700">Pending SQL</span>
+                        <span className="text-[11px] font-sans font-semibold text-amber-700">Unavailable</span>
                       )}
                     </td>
 
                     <td className="py-3 px-4 font-mono text-amber-600 font-bold tabular-nums">
                       {user.bonus_balance_available ? (
-                        `₹${user.bonus_balance || 0}`
+                        `₹${user.bonus_balance ?? 0}`
                       ) : (
-                        <span className="text-[11px] font-sans font-semibold text-slate-400">Pending SQL</span>
+                        <span className="text-[11px] font-sans font-semibold text-slate-400">Unavailable</span>
                       )}
                     </td>
 
@@ -316,7 +358,15 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
                           pendingIdempotencyRef.current = null;
                           setSelectedUser(user);
                         }}
-                        className="px-3 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold rounded-lg text-xs cursor-pointer"
+                        disabled={!user.wallet_balance_available || walletRpcStatus !== 'available'}
+                        title={
+                          !user.wallet_balance_available
+                            ? 'Wallet balance unavailable for this account'
+                            : walletRpcStatus !== 'available'
+                            ? 'Atomic RPC adjust_fundora_wallet_atomic is unavailable'
+                            : 'Adjust wallet balance'
+                        }
+                        className="px-3 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold rounded-lg text-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Adjust Balance
                       </button>
@@ -329,10 +379,14 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
         ) : (
           <div className="space-y-4">
             {ledgerRes?.status === 'error' && (
-              <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-bold block">Wallet Ledger Table Notice</span>
+                  <span className="font-bold block">
+                    {/permission denied|42501|401|403/i.test(ledgerRes.error || '')
+                      ? 'Wallet Ledger Permission Denied'
+                      : 'Wallet Ledger Unavailable'}
+                  </span>
                   <span className="font-mono text-[11px]">{ledgerRes.error}</span>
                 </div>
               </div>
@@ -355,7 +409,7 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-slate-400">
                         {ledgerRes?.status === 'error'
-                          ? 'Run Master SQL Migration in Supabase SQL tab to create public.wallet_transactions.'
+                          ? ledgerRes.error || 'Unable to load public.wallet_transactions.'
                           : 'No wallet ledger entries recorded yet.'}
                       </td>
                     </tr>
@@ -405,15 +459,26 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
               User: <strong>{selectedUser.full_name}</strong> · Current Balance:{' '}
               {selectedUser.wallet_balance_available
                 ? `₹${selectedUser.wallet_balance.toLocaleString()}`
-                : 'Unavailable (wallet_balance column pending SQL)'}
+                : 'Unavailable'}
             </p>
+
+            {!canAdjustSelectedUser && (
+              <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
+                {walletRpcStatus === 'checking'
+                  ? 'Checking availability of atomic RPC adjust_fundora_wallet_atomic...'
+                  : !selectedUser.wallet_balance_available
+                  ? 'Wallet adjustment is unavailable because wallet_balance data could not be loaded for this account.'
+                  : 'Wallet adjustment is disabled because atomic RPC adjust_fundora_wallet_atomic is not available on Supabase. No balance changes will be simulated.'}
+              </div>
+            )}
 
             <form onSubmit={handleAdjust} className="space-y-4">
               <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-lg">
                 <button
                   type="button"
+                  disabled={!canAdjustSelectedUser}
                   onClick={() => setType('credit')}
-                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer ${
+                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     type === 'credit' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'
                   }`}
                 >
@@ -422,8 +487,9 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
                 </button>
                 <button
                   type="button"
+                  disabled={!canAdjustSelectedUser}
                   onClick={() => setType('debit')}
-                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer ${
+                  className={`py-1.5 text-xs font-bold rounded-md flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     type === 'debit' ? 'bg-white text-red-700 shadow-xs' : 'text-slate-600'
                   }`}
                 >
@@ -438,9 +504,10 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
                   type="number"
                   required
                   min={1}
+                  disabled={!canAdjustSelectedUser}
                   value={amount}
                   onChange={e => setAmount(e.target.value ? Number(e.target.value) : '')}
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
 
@@ -449,10 +516,11 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
                 <input
                   type="text"
                   required
+                  disabled={!canAdjustSelectedUser}
                   value={reason}
                   onChange={e => setReason(e.target.value)}
                   placeholder="e.g. Compensation / Reconciled bank credit"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
 
@@ -469,8 +537,8 @@ export const WalletManagementSection: React.FC<WalletManagementSectionProps> = (
                 </button>
                 <button
                   type="submit"
-                  disabled={isBusy}
-                  className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm cursor-pointer"
+                  disabled={isBusy || !canAdjustSelectedUser}
+                  className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Confirm Adjustment
                 </button>

@@ -242,6 +242,7 @@ const SAFE_FALLBACK_COLUMNS: Record<string, string[]> = {
     'full_name',
     'referred_by',
     'is_active',
+    'wallet_balance',
     'total_earning',
     'role',
     'created_at',
@@ -1596,17 +1597,28 @@ function mapRawUserRow(row: any): {
   const phone = String(row.mobile || row.phone || row.mobile_number || row.phone_number || row.contact || '');
   const email = String(row.email || row.user_email || '');
 
-  const walletBalanceAvailable =
+  const hasWalletBalanceCol =
     'wallet_balance' in row || 'balance' in row || 'wallet' in row || 'coins' in row || 'credits' in row;
-  const walletBalance = Number(
-    row.wallet_balance ?? row.balance ?? row.wallet ?? row.coins ?? row.credits ?? 0
-  );
+  const rawWalletValue =
+    row.wallet_balance ?? row.balance ?? row.wallet ?? row.coins ?? row.credits;
+  const parsedWallet =
+    rawWalletValue !== undefined && rawWalletValue !== null && rawWalletValue !== ''
+      ? Number(rawWalletValue)
+      : NaN;
+  const walletBalanceAvailable = hasWalletBalanceCol && Number.isFinite(parsedWallet);
+  const walletBalance = walletBalanceAvailable ? parsedWallet : 0;
   const totalEarning =
-    row.total_earning !== undefined && row.total_earning !== null
+    row.total_earning !== undefined && row.total_earning !== null && Number.isFinite(Number(row.total_earning))
       ? Number(row.total_earning)
       : undefined;
-  const bonusBalanceAvailable = 'bonus_balance' in row || 'bonus' in row;
-  const bonusBalance = Number(row.bonus_balance ?? row.bonus ?? 0);
+  const hasBonusBalanceCol = 'bonus_balance' in row || 'bonus' in row;
+  const rawBonusValue = row.bonus_balance ?? row.bonus;
+  const parsedBonus =
+    rawBonusValue !== undefined && rawBonusValue !== null && rawBonusValue !== ''
+      ? Number(rawBonusValue)
+      : NaN;
+  const bonusBalanceAvailable = hasBonusBalanceCol && Number.isFinite(parsedBonus);
+  const bonusBalance = bonusBalanceAvailable ? parsedBonus : 0;
   const referralCodeAvailable = 'referral_code' in row && row.referral_code !== undefined;
   const authUserIdAvailable = 'auth_user_id' in row;
 
@@ -3466,10 +3478,18 @@ export async function fetchWalletLedgerWithDiagnostics(
     const duration = Date.now() - startTime;
 
     if (error) {
+      const isPermissionError =
+        error.code === '42501' ||
+        status === 401 ||
+        status === 403 ||
+        /permission denied|row-level security|insufficient privilege/i.test(error.message || '');
+      const prefix = isPermissionError
+        ? 'Permission denied reading public.wallet_transactions'
+        : 'public.wallet_transactions query failed';
       return {
         data: [],
         status: 'error',
-        error: `public.wallet_transactions query failed (${error.code || status}): ${error.message}`,
+        error: `${prefix} (${error.code || status}): ${error.message}`,
         tableProbed: 'wallet_transactions',
         rowCount: 0,
         detectedColumns: [],
